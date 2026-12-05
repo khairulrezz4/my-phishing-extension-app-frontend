@@ -49,3 +49,6 @@ dist/
 feature_cache/
 .pytest_cache/
 .git/
+
+# Claude Code local settings
+.claude/settings.local.json
