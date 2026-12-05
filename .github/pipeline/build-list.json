@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "buildCommand": "npm run build",
+  "testCommand": "",
+  "artifacts": [
+    {
+      "name": "rf-password-manager-dist",
+      "path": "rf-password-manager/dist"
+    }
+  ]
+}

@@ -1,0 +1,61 @@
+---
+# Add a branch ruleset requiring pull requests to protected branches.
+name: Application DevSecOps Pipeline
+
+on:
+  pull_request:
+    branches:
+      - main
+      - develop
+      - 'release/**'
+  push:
+    branches:
+      - '**'
+    tags:
+      - 'v*'
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dso-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  devsecops:
+    name: Run central DevSecOps workflow
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      pull-requests: read
+      security-events: write
+    uses: khairulrezz4/my-devsecops-project/.github/workflows/DEVSECOPS_WORKFLOW_MAIN.yml@d2694ab18e58aa57a55c8b7cfed10895d82460ec # develop, PR #16
+    with:
+      runtime: node
+      runtime-version: '22'
+      working-directory: rf-password-manager
+      install-command: npm ci
+      build-command: npm run build
+      skip-tests: true
+      artifact-path: rf-password-manager/dist
+      artifact-name: rf-password-manager-dist
+      codeql-languages: javascript-typescript
+      dependency-severity-threshold: high
+      deploy-enabled: false
+
+  extension-release:
+    name: Publish extension release
+    needs: devsecops
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      actions: read
+      contents: write
+    uses: khairulrezz4/my-devsecops-project/.github/workflows/reusable-release.yml@d2694ab18e58aa57a55c8b7cfed10895d82460ec # develop, PR #16
+    with:
+      artifact-name: rf-password-manager-dist
+      artifact-sha256: ${{ needs.devsecops.outputs['artifact-sha256'] }}
+      asset-name: rf-password-manager.zip
