@@ -1,28 +1,21 @@
 ---
-# Add a branch ruleset requiring pull requests to protected branches.
 name: Application DevSecOps Pipeline
 
+# main and develop are protected by a ruleset and do not run this pipeline.
 on:
-  pull_request:
-    branches:
-      - main
-      - develop
-      - 'release/**'
   push:
     branches:
-      - '**'
+      - 'feature/**'
+      - 'release/**'
     tags:
       - 'v*'
-  schedule:
-    - cron: '0 3 * * 1'
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: dso-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 jobs:
   devsecops:
