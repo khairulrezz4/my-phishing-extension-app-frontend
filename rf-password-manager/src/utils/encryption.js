@@ -1,6 +1,9 @@
 // src/utils/encryption.js
 // AES-GCM encryption utilities for credential storage
 
+// Changing this makes existing records undecryptable; it would need a stored per-record value first.
+export const PBKDF2_ITERATIONS = 100000;
+
 /**
  * Derives an encryption key from PIN using PBKDF2
  * @param {string} pin - User's PIN
@@ -25,7 +28,7 @@ export async function deriveKeyFromPin(pin, salt) {
     {
       name: 'PBKDF2',
       salt: salt,
-      iterations: 100000,  // Industry standard
+      iterations: PBKDF2_ITERATIONS,
       hash: 'SHA-256'
     },
     keyMaterial,
@@ -98,66 +101,96 @@ export async function decryptText(encryptedText, key, iv) {
   return decoder.decode(decryptedBuffer);
 }
 
+export const CREDENTIAL_FORMAT_VERSION = 2;
+
 /**
- * Encrypts a credential object
+ * Encrypts a credential object as one AES-GCM message (format v2).
+ * Only id, iv and salt stay in plaintext.
  * @param {Object} credential - Credential to encrypt
  * @param {string} pin - User's PIN
- * @returns {Promise<Object>} Encrypted credential with IV
+ * @returns {Promise<Object>} Encrypted credential
  */
 export async function encryptCredential(credential, pin) {
-  // Generate unique salt and IV for this credential
   const salt = generateSalt();
   const iv = generateIV();
-  
-  // Derive encryption key from PIN
   const key = await deriveKeyFromPin(pin, salt);
-  
-  // Encrypt sensitive fields
-  const encryptedSite = await encryptText(credential.site, key, iv);
-  const encryptedUsername = await encryptText(credential.username, key, iv);
-  const encryptedPassword = await encryptText(credential.password, key, iv);
-  
+  const { site, username, password, riskScore = null, riskFactors = {} } = credential;
+  const data = await encryptText(JSON.stringify({ site, username, password, riskScore, riskFactors }), key, iv);
+
   return {
+    v: CREDENTIAL_FORMAT_VERSION,
     id: credential.id,
-    site: encryptedSite,
-    username: encryptedUsername,
-    password: encryptedPassword,
+    data,
     iv: arrayBufferToHex(iv),
-    salt: arrayBufferToHex(salt),
-    favicon: credential.favicon, // Not encrypted (public)
-    riskScore: credential.riskScore,
-    riskFactors: credential.riskFactors
+    salt: arrayBufferToHex(salt)
   };
 }
 
 /**
- * Decrypts a credential object
+ * Decrypts a credential object (v2, or legacy v1 with one IV shared by three fields)
  * @param {Object} encryptedCredential - Encrypted credential
  * @param {string} pin - User's PIN
  * @returns {Promise<Object>} Decrypted credential
  */
 export async function decryptCredential(encryptedCredential, pin) {
-  // Convert hex strings back to Uint8Array
   const iv = hexToUint8Array(encryptedCredential.iv);
   const salt = hexToUint8Array(encryptedCredential.salt);
-  
-  // Derive decryption key from PIN
   const key = await deriveKeyFromPin(pin, salt);
-  
-  // Decrypt sensitive fields
-  const site = await decryptText(encryptedCredential.site, key, iv);
-  const username = await decryptText(encryptedCredential.username, key, iv);
-  const password = await decryptText(encryptedCredential.password, key, iv);
-  
+
+  if (encryptedCredential.v === CREDENTIAL_FORMAT_VERSION) {
+    return { id: encryptedCredential.id, ...JSON.parse(await decryptText(encryptedCredential.data, key, iv)) };
+  }
+
   return {
     id: encryptedCredential.id,
-    site,
-    username,
-    password,
-    favicon: encryptedCredential.favicon,
+    site: await decryptText(encryptedCredential.site, key, iv),
+    username: await decryptText(encryptedCredential.username, key, iv),
+    password: await decryptText(encryptedCredential.password, key, iv),
     riskScore: encryptedCredential.riskScore,
     riskFactors: encryptedCredential.riskFactors
   };
+}
+
+/**
+ * Decrypts the stored list and upgrades legacy records (plaintext or v1) to v2.
+ * Records that cannot be decrypted are kept in `stored` untouched and listed in `corrupted`.
+ * @returns {Promise<{ credentials: Object[], stored: Object[], corrupted: Object[], changed: boolean }>}
+ */
+export async function openVault(list, pin) {
+  const credentials = [];
+  const stored = [];
+  const corrupted = [];
+  let changed = false;
+
+  for (const record of list) {
+    try {
+      let credential;
+      if (record.iv && record.salt) {
+        credential = await decryptCredential(record, pin);
+      } else if (record.password) {
+        credential = record;
+      } else {
+        throw new Error('unrecognised record');
+      }
+      const current = record.v === CREDENTIAL_FORMAT_VERSION;
+      stored.push(current ? record : await encryptCredential(credential, pin));
+      credentials.push(credential);
+      changed ||= !current;
+    } catch {
+      stored.push(record);
+      corrupted.push(record);
+    }
+  }
+  return { credentials, stored, corrupted, changed };
+}
+
+/**
+ * Applies upgrades to the latest stored list. `before[i]` was upgraded to `after[i]`.
+ * Records added since are kept, deleted ones stay deleted.
+ */
+export function mergeUpgrades(latest, before, after) {
+  const upgrades = new Map(before.map((record, i) => [JSON.stringify(record), after[i]]));
+  return latest.map((record) => upgrades.get(JSON.stringify(record)) ?? record);
 }
 
 // Helper functions for conversion
@@ -180,14 +213,14 @@ function base64ToArrayBuffer(base64) {
   return bytes.buffer;
 }
 
-function arrayBufferToHex(buffer) {
+export function arrayBufferToHex(buffer) {
   const bytes = new Uint8Array(buffer);
   return Array.from(bytes)
     .map(b => b.toString(16).padStart(2, '0'))
     .join('');
 }
 
-function hexToUint8Array(hex) {
+export function hexToUint8Array(hex) {
   const bytes = new Uint8Array(hex.length / 2);
   for (let i = 0; i < hex.length; i += 2) {
     bytes[i / 2] = parseInt(hex.substr(i, 2), 16);

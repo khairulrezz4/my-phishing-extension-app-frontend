@@ -1,4 +1,29 @@
 // src/utils/api.js
+
+// Turns a model response into a verdict. A response without a usable probability is an error, never "safe".
+export function classifyRisk(result) {
+  const score = result?.probability;
+  if (typeof score !== 'number' || !(score >= 0 && score <= 1)) {
+    throw new Error('INVALID_MODEL_RESPONSE');
+  }
+  const threshold = result.threshold ?? 0.5;
+  const label = result.phishing_label ?? null;
+  if (!(typeof threshold === 'number' && threshold >= 0 && threshold <= 1) || ![null, 'phishing', 'legitimate'].includes(label)) {
+    throw new Error('INVALID_MODEL_RESPONSE');
+  }
+  const isPhishing = label ? label === 'phishing' : score >= threshold;
+  return { score, threshold, status: isPhishing ? 'phishing' : 'legit' };
+}
+
+// Autofill fails closed: only a fresh 'legit' verdict allows it.
+export async function checkBeforeFill(url) {
+  try {
+    return classifyRisk(await queryLocalModel(url)).status;
+  } catch {
+    return 'unavailable';
+  }
+}
+
 export async function queryLocalModel(url) {
   try {
     const resp = await fetch("http://127.0.0.1:5000/predict_url", {

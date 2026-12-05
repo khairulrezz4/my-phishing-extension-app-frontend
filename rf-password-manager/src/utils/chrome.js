@@ -19,10 +19,6 @@ export function saveStorageData(data, callback) {
   chrome.storage.local.set(data, callback);
 }
 
-export function queryLoginState(tabId, callback) {
-  chrome.runtime.sendMessage({ type: 'query-login-state', tabId }, callback);
-}
-
 export function setAutofillEnabled(enabled, callback) {
   chrome.runtime.sendMessage({ type: 'set-autofill-enabled', enabled }, callback);
 }

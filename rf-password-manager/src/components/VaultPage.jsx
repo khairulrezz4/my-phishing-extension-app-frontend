@@ -1,11 +1,12 @@
 // src/components/VaultPage.jsx
 import React from "react";
 import RiskIndicator from "./RiskIndicator";
+import { faviconFor } from "../utils/url";
 
 export default function VaultPage({ 
   vaultLocked, 
+  onUnlock,
   credentials, 
-  canFill, 
   currentTabUrl,
   checkUrlMatch,
   revealedId,
@@ -69,7 +70,11 @@ export default function VaultPage({
       {vaultLocked ? (
         <div className="empty" style={{ textAlign: 'left' }}>
           <div style={{ fontWeight: 600, marginBottom: 6 }}>Vault is locked</div>
-          <div className="small-muted">Turn on Autofill Detection to unlock your vault.</div>
+          {onUnlock ? (
+            <button className="btn-primary small" onClick={onUnlock}>Enter PIN</button>
+          ) : (
+            <div className="small-muted">Turn on Autofill Detection to unlock your vault.</div>
+          )}
         </div>
       ) : (
         <div className="vault-content">
@@ -78,15 +83,15 @@ export default function VaultPage({
           ) : (
             credentials.map((cred) => {
               // Check if this specific credential matches the current URL
-              const credMatches = currentTabUrl && checkUrlMatch && checkUrlMatch(currentTabUrl, [cred]);
-              const canFillThisCred = canFill || credMatches;
+              // A login form on some other site must never enable Fill
+              const canFillThisCred = !!(currentTabUrl && checkUrlMatch?.(currentTabUrl, [cred]));
               
               return (
               <div className="cred-item" key={cred.id}>
                 <div className="avatar">
-                  {cred.favicon ? (
+                  {faviconFor(cred.site) ? (
                     <img
-                      src={cred.favicon}
+                      src={faviconFor(cred.site)}
                       alt={cred.site}
                       onError={(e) => { e.currentTarget.style.display = 'none'; }}
                     />
@@ -106,7 +111,7 @@ export default function VaultPage({
                       className={`btn btn-fill ${canFillThisCred ? '' : 'disabled'}`}
                       onClick={() => onFillCredential(cred)}
                       disabled={!canFillThisCred}
-                      title={canFillThisCred ? "Fill on this login page" : "Fill disabled — this site doesn't match current page"}
+                      title={canFillThisCred ? "Fill on this site" : "Fill disabled — this site doesn't match current page"}
                     >
                       Fill
                     </button>

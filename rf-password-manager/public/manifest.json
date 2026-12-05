@@ -2,6 +2,7 @@
   "manifest_version": 3,
   "name": "Password Manager with Phishing Detection using Random Forest",
   "version": "0.1",
+  "minimum_chrome_version": "102",
   "description": "A secure password manager with AI-powered phishing detection using Random Forest machine learning.",
   "icons": {
     "16": "icon16.png",
