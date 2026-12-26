@@ -1,5 +1,5 @@
 // src/RFPasswordManagerPopup.jsx
-import React, { useState, useEffect } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import "./index.css";
 import { PowerIcon } from "./components/Icons";
 import HomePage from "./components/HomePage";
@@ -7,11 +7,11 @@ import VaultPage from "./components/VaultPage";
 import AddPasswordPage from "./components/AddPasswordPage";
 import PinSetup from "./components/PinSetup";
 import PinPrompt from "./components/PinPrompt";
-import { queryLocalModel } from "./utils/api";
+import { queryLocalModel, classifyRisk, checkBeforeFill } from "./utils/api";
+import { withScheme, originOf, checkUrlMatchesCredentials } from "./utils/url";
 import { 
   loadStorageData, 
   saveStorageData, 
-  queryLoginState, 
   setAutofillEnabled as sendAutofillEnabled,
   fillCredential,
   openAndFill
@@ -27,439 +27,169 @@ import {
   getSessionPin
 } from "./utils/pinAuth";
 import { logEvent, EventTypes, exportLogsAsTxt } from "./utils/eventLogger";
-import { encryptCredential, decryptCredential } from "./utils/encryption";
+import { encryptCredential, openVault, mergeUpgrades } from "./utils/encryption";
 
 export default function RFPasswordManagerPopup() {
-  const [vaultLocked, setVaultLocked] = useState(true);
-  const [autofillEnabled, setAutofillEnabled] = useState(true);
+  const [autofillEnabled, setAutofillEnabled] = useState(null); // null until read from storage
   const [page, setPage] = useState("home");
-  const [query, setQuery] = useState("");
   const [statusMessage, setStatusMessage] = useState("");
   const [credentials, setCredentials] = useState([]);
-  const [canFill, setCanFill] = useState(false);
   const [currentTabUrl, setCurrentTabUrl] = useState("");
   const [form, setForm] = useState({ site: "", username: "", password: "" });
   const [revealedId, setRevealedId] = useState(null);
   const [siteRisk, setSiteRisk] = useState(null); // { score, features, checkedUrl, message }
   const [siteChecking, setSiteChecking] = useState(false);
-  const [homeRisk, setHomeRisk] = useState(null); // { status: 'legit'|'phishing'|'unknown'|'error', score, url }
+  const [homeRisk, setHomeRisk] = useState(null); // { status: 'legit'|'phishing'|'unknown'|'error', score, url, tabId }
   const [homeChecking, setHomeChecking] = useState(false);
-  
+
   // PIN authentication states
   const [pinSetupRequired, setPinSetupRequired] = useState(false);
   const [pinPromptVisible, setPinPromptVisible] = useState(false);
-  const [currentPin, setCurrentPin] = useState(null); // Store PIN in memory only
-  const [pendingAction, setPendingAction] = useState(null); // Track action to perform after PIN unlock
   const [loadTrigger, setLoadTrigger] = useState(0); // Force reload trigger
   const [pinUnlocked, setPinUnlocked] = useState(false);
   const [tamperedCount, setTamperedCount] = useState(0); // Track tampered credentials detected
   const [validationAlert, setValidationAlert] = useState(null); // { message, type }
-  const sessionClearTimer = React.useRef(null);
+  const pendingAction = useRef(null); // 'turnOn' | 'saveCredential', run after PIN unlock
+  const riskCheckId = useRef(0); // only the newest tab check may publish its verdict
 
-  // Check if PIN is set up on initial load
+  const vaultLocked = !(autofillEnabled && pinUnlocked);
+
+  // Read settings and PIN state on popup open
   useEffect(() => {
-    isPinSetup((hasPin) => {
-      if (!hasPin) {
-        setPinSetupRequired(true);
-        setPinUnlocked(false);
-      } else {
+    loadStorageData(["rf_autofill_enabled"], (res) => {
+      const enabled = res.rf_autofill_enabled !== false;
+      setAutofillEnabled(enabled);
+      isPinSetup((hasPin) => {
+        if (!hasPin) {
+          setPinSetupRequired(true);
+          return;
+        }
         isSessionUnlocked((unlocked) => {
           setPinUnlocked(unlocked);
-          if (unlocked) {
-            // Trigger credential load if already unlocked
-            setLoadTrigger(prev => prev + 1);
-          }
+          if (!unlocked && enabled) setPinPromptVisible(true);
         });
-      }
+      });
     });
   }, []);
 
-  // Load credentials and settings from chrome.storage when vault is unlocked
+  // Decrypted credentials exist in memory only while the vault is unlocked
   useEffect(() => {
-    // Only load credentials if vault is unlocked
     if (!pinUnlocked) {
+      setCredentials([]);
+      setRevealedId(null);
       return;
     }
 
-    loadStorageData(["rf_creds", "rf_autofill_enabled", "rf_vault_locked"], async (res) => {
-      let list = Array.isArray(res.rf_creds) ? res.rf_creds : [];
-      
-      // Get PIN from encrypted session storage (survives popup close/reopen)
-      getSessionPin(async (pin) => {
-        if (pin) {
-          setCurrentPin(pin);
-          
-          // Decrypt credentials if they are encrypted and PIN is available
-          if (list.length > 0) {
-            const decryptedList = [];
-            let tamperedCredentials = 0;
-            for (const cred of list) {
-              // Check if credential is encrypted (has iv and salt fields)
-              if (cred.iv && cred.salt) {
-                try {
-                  const decrypted = await decryptCredential(cred, pin);
-                  decryptedList.push(decrypted);
-                } catch (error) {
-                  // This credential is corrupted/tampered - DO NOT include it
-                  tamperedCredentials++;
-                }
-              } else {
-                // Legacy plaintext credential
-                decryptedList.push(cred);
-              }
-            }
-            list = decryptedList;
-            
-            // Alert user if tampered credentials were detected
-            if (tamperedCredentials > 0) {
-              setTamperedCount(tamperedCredentials);
-              setStatusMessage(`⚠️ Security Alert: ${tamperedCredentials} tampered credential(s) detected and rejected!`);
-              logEvent(EventTypes.SECURITY_THREAT, {
-                message: `Tampered credentials detected: ${tamperedCredentials}`,
-                action: 'rejected'
-              });
-            }
-          }
-        } else {
-          // No PIN available but we're marked as unlocked
-          // This means session storage might be corrupted or PIN retrieval failed
-          // Check if there are encrypted credentials that need decryption
-          const hasEncrypted = list.some(cred => cred.iv && cred.salt);
-          if (hasEncrypted) {
-            // Prompt for PIN to decrypt
-            setPinPromptVisible(true);
-            setStatusMessage("Please enter your PIN to view credentials.");
-            return;
-          }
-        }
-        
-          // MIGRATION: Check if there are any plaintext (unencrypted) credentials
-        const plaintextCreds = list.filter(cred => !cred.iv && !cred.salt && cred.password);
-        if (plaintextCreds.length > 0 && pin) {
-          
-          // Encrypt all plaintext credentials
-          const encryptedMigrated = [];
-          for (const plainCred of plaintextCreds) {
-            try {
-              const encrypted = await encryptCredential(plainCred, pin);
-              encryptedMigrated.push(encrypted);
-            } catch (e) {
-            }
-          }
-          
-          // Replace plaintext with encrypted in storage
-          if (encryptedMigrated.length > 0) {
-            // Get current storage list (which may have both encrypted and plaintext)
-            const currentStorageList = Array.isArray(res.rf_creds) ? res.rf_creds : [];
-            
-            // Build new list: keep existing encrypted, replace plaintext with encrypted
-            const newStorageList = currentStorageList.map(cred => {
-              if (!cred.iv && !cred.salt && cred.password) {
-                // This is plaintext - find its encrypted version
-                const encrypted = encryptedMigrated.find(e => e.id === cred.id);
-                return encrypted || cred; // Use encrypted or keep original if encryption failed
-              }
-              return cred; // Already encrypted
-            });
-            
-            // Save migrated data back to storage
-            saveStorageData({ rf_creds: newStorageList }, () => {
-              console.log('[Migration] Successfully encrypted and saved', encryptedMigrated.length, 'credentials');
-            });
-            
-            // Update display list with decrypted versions
-            list = list.map(cred => {
-              if (!cred.iv && !cred.salt && cred.password) {
-                // This was plaintext, now it's encrypted in storage but we keep decrypted for display
-                return cred;
-              }
-              return cred;
-            });
-          }
-        }
-        
-        // Set credentials after decryption/migration completes
-        setCredentials(list);
-
-        // Determine stored autofill value; fall back to current state when absent
-          const storedAutofill = (typeof res.rf_autofill_enabled === 'boolean') ? res.rf_autofill_enabled : autofillEnabled;
-          setAutofillEnabled(storedAutofill);
-          // Prefer explicit stored vault lock state if present, otherwise infer from the resolved autofill state
-          if (typeof res.rf_vault_locked === 'boolean') {
-            setVaultLocked(res.rf_vault_locked);
-          } else {
-            setVaultLocked(!storedAutofill);
-          }
-      });
-    });
-  }, [pinUnlocked, loadTrigger]); // Re-run when pinUnlocked changes OR loadTrigger changes  // Ensure vault lock state always matches autofill state
-  useEffect(() => {
-    // Vault is unlocked only when autofill is enabled AND PIN session is unlocked
-    setVaultLocked(!(autofillEnabled && pinUnlocked));
-  }, [autofillEnabled]);
-
-  // Update extension badge icon based on risk status
-  useEffect(() => {
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      const tab = tabs && tabs[0];
-      if (!tab || !tab.id) return;
-      
-      if (!homeRisk) {
-        chrome.runtime.sendMessage({
-          type: 'update-phishing-status',
-          tabId: tab.id,
-          status: 'unknown',
-          score: null,
-          threshold: null
-        });
+    let cancelled = false;
+    getSessionPin((pin) => {
+      if (cancelled) return;
+      if (!pin) {
+        setPinUnlocked(false);
+        setPinPromptVisible(true);
         return;
       }
-      
-      chrome.runtime.sendMessage({
-        type: 'update-phishing-status',
-        tabId: tab.id,
-        status: homeRisk.status,
-        score: homeRisk.score,
-        threshold: homeRisk.threshold
+      loadStorageData(["rf_creds"], async (res) => {
+        const list = Array.isArray(res.rf_creds) ? res.rf_creds : [];
+        const vault = await openVault(list, pin);
+
+        if (vault.changed) {
+          // Re-read so a save or delete made during decryption is not overwritten.
+          loadStorageData(["rf_creds"], (latest) => {
+            persist(mergeUpgrades(latest.rf_creds || [], list, vault.stored));
+          });
+        }
+        if (cancelled) return;
+
+        setCredentials(vault.credentials);
+        setTamperedCount(vault.corrupted.length);
+        if (vault.corrupted.length > 0) {
+          setStatusMessage(`⚠️ Security Alert: ${vault.corrupted.length} tampered credential(s) detected and rejected!`);
+          logEvent(EventTypes.SECURITY_THREAT, {
+            message: `Tampered credentials detected: ${vault.corrupted.length}`,
+            action: 'rejected'
+          });
+        }
       });
+    });
+    return () => { cancelled = true; };
+  }, [pinUnlocked, loadTrigger]);
+
+  // Report the verdict to the worker for the tab that was actually checked
+  useEffect(() => {
+    if (!homeRisk?.tabId) return;
+    chrome.runtime.sendMessage({
+      type: 'update-phishing-status',
+      tabId: homeRisk.tabId,
+      status: homeRisk.status,
+      score: homeRisk.score,
+      threshold: homeRisk.threshold
     });
   }, [homeRisk]);
 
   useEffect(() => {
-    // Query current active tab and ask background if it's a login page
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      const tab = tabs && tabs[0];
-      if (!tab) { 
-        setCanFill(false); 
-        setCurrentTabUrl("");
-        return; 
-      }
-      
-      // Store current tab URL for per-credential matching
-      setCurrentTabUrl(tab.url || "");
-      
-      // When disabled, canFill is false regardless of page
-      if (!autofillEnabled) { setCanFill(false); return; }
-      
-      // Check if current URL matches any saved credentials
-      const hasMatchingCredential = checkUrlMatchesCredentials(tab.url, credentials);
-      
-      queryLoginState(tab.id, (resp) => {
-        // Enable fill if: (login page detected) OR (has matching credential)
-        setCanFill(!!(resp && resp.login) || hasMatchingCredential);
-      });
-    });
-
-    // Also perform homepage phishing check for active tab
-    checkActiveTabRisk();
-
-    // Listen for tab activation
-    const onActivated = (info) => {
-      chrome.tabs.get(info.tabId, (tab) => {
-        setCurrentTabUrl(tab?.url || "");
-        const hasMatchingCredential = checkUrlMatchesCredentials(tab?.url, credentials);
-        queryLoginState(info.tabId, (resp) => {
-          setCanFill(!!(resp && resp.login) || hasMatchingCredential);
-        });
+    const refresh = () => {
+      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+        setCurrentTabUrl(tabs?.[0]?.url || "");
       });
       checkActiveTabRisk();
     };
-    chrome.tabs.onActivated && chrome.tabs.onActivated.addListener(onActivated);
-    
-    // Listen for tab updates (URL changes, reloads)
-    const onUpdated = (tabId, changeInfo, tab) => {
-      if (changeInfo.status === 'complete') {
-        chrome.tabs.query({ active: true, currentWindow: true }, (activeTabs) => {
-          if (activeTabs[0] && activeTabs[0].id === tabId) {
-            checkActiveTabRisk();
-          }
-        });
-      }
-    };
-    chrome.tabs.onUpdated && chrome.tabs.onUpdated.addListener(onUpdated);
-    
-    return () => {
-      chrome.tabs.onActivated && chrome.tabs.onActivated.removeListener(onActivated);
-      chrome.tabs.onUpdated && chrome.tabs.onUpdated.removeListener(onUpdated);
-    };
-  }, [autofillEnabled, credentials]);
+    refresh();
 
-  // Helper: persist credentials to chrome.storage
-  // IMPORTANT: This function expects ENCRYPTED credentials for storage
-  // Only use this with encryptedList from storage operations
+    const onUpdated = (tabId, changeInfo, tab) => {
+      if (changeInfo.status === 'complete' && tab?.active) refresh();
+    };
+    chrome.tabs.onActivated?.addListener(refresh);
+    chrome.tabs.onUpdated?.addListener(onUpdated);
+
+    return () => {
+      chrome.tabs.onActivated?.removeListener(refresh);
+      chrome.tabs.onUpdated?.removeListener(onUpdated);
+    };
+  }, [autofillEnabled]);
+
+  // Expects ENCRYPTED records. Decrypted data stays in React state only.
   const persist = (encryptedList) => {
     saveStorageData({ rf_creds: encryptedList }, () => {
-      console.log('[Persist] Saved', encryptedList.length, 'encrypted credentials');
-      // Note: Do NOT call setCredentials here - it should hold decrypted data
-      // The caller should handle state updates separately
+      if (chrome.runtime.lastError) setStatusMessage("⚠️ Could not write to storage.");
     });
   };
 
-  // Helper: check if current URL matches any saved credentials
-  const checkUrlMatchesCredentials = (currentUrl, creds) => {
-    if (!currentUrl || !creds || creds.length === 0) return false;
-    
-    try {
-      const current = new URL(currentUrl);
-      const currentOrigin = current.origin;
-      const currentPath = current.pathname;
-      
-      return creds.some(cred => {
-        try {
-          // Handle credentials that might have query parameters or full paths
-          let savedSite = cred.site;
-          if (!/^https?:\/\//i.test(savedSite)) savedSite = 'https://' + savedSite;
-          
-          const saved = new URL(savedSite);
-          
-          // First check: exact origin match required
-          if (saved.origin !== currentOrigin) return false;
-          
-          // Second check: flexible path matching
-          // Remove query params and hash from both URLs for comparison
-          const savedPath = saved.pathname.split('?')[0].split('#')[0];
-          const currPath = currentPath.split('?')[0].split('#')[0];
-          
-          // Extract base paths for auth URLs (e.g., /v3/signin from /v3/signin/identifier)
-          const getBasePath = (path) => {
-            const authSegments = ['signin', 'login', 'auth', 'authenticate'];
-            const parts = path.split('/').filter(p => p);
-            for (let i = 0; i < parts.length; i++) {
-              if (authSegments.includes(parts[i].toLowerCase())) {
-                return '/' + parts.slice(0, i + 1).join('/');
-              }
-            }
-            return path;
-          };
-          
-          const savedBase = getBasePath(savedPath);
-          const currentBase = getBasePath(currPath);
-          
-          // Match if base paths match or one starts with the other
-          return savedBase === currentBase || 
-                 currPath.startsWith(savedPath) || 
-                 savedPath.startsWith(currPath) ||
-                 currPath.startsWith(savedBase) ||
-                 savedBase.startsWith(currentBase);
-        } catch (e) {
-          return false;
-        }
-      });
-    } catch (e) {
-      return false;
-    }
-  };
-
-  const filtered = credentials.filter(
-    (c) =>
-      c.site.toLowerCase().includes(query.toLowerCase()) ||
-      (c.username || "").toLowerCase().includes(query.toLowerCase())
-  );
-
   function toggleAutofill() {
-    const next = !autofillEnabled;
-    
-    // If turning ON and PIN is set up, require authentication
-    if (next) {
-      isPinSetup((hasPin) => {
-        if (hasPin && !pinUnlocked) {
-          console.log('[PIN] Turning ON requires PIN authentication');
-          setPinPromptVisible(true);
-          // Store the intended action
-          window.__pendingAction = 'turnOn';
-          return;
-        }
-        
-        // Either no PIN set up, or already unlocked - proceed
-        performToggleOn();
-      });
-    } else {
-      // Turning OFF - no PIN needed, just lock everything
+    // Turning OFF needs no PIN, it only locks
+    if (autofillEnabled) {
       performToggleOff();
+      return;
     }
+    isPinSetup((hasPin) => {
+      if (hasPin && !pinUnlocked) {
+        pendingAction.current = 'turnOn';
+        setPinPromptVisible(true);
+        return;
+      }
+      performToggleOn();
+    });
   }
 
   function performToggleOn() {
     setAutofillEnabled(true);
     saveStorageData({ rf_autofill_enabled: true });
-    
-    // Log event
     logEvent(EventTypes.MANAGER_ENABLED);
     logEvent(EventTypes.VAULT_UNLOCKED);
-    
-    // Notify background immediately
-    try {
-      sendAutofillEnabled(true);
-    } catch (e) {}
-    
-    // Auto-unlock the vault
-    setVaultLocked(false);
-    saveStorageData({ rf_vault_locked: false });
+    sendAutofillEnabled(true);
     setStatusMessage("Autofill enabled — vault unlocked");
-
-    // If we scheduled a delayed session-clear when user turned OFF recently,
-    // cancel it so the session remains available (avoids immediate re-prompt).
-    try {
-      if (sessionClearTimer.current) {
-        clearTimeout(sessionClearTimer.current);
-        sessionClearTimer.current = null;
-      }
-    } catch (e) {}
-
-    // Recompute canFill right away and again shortly after to allow rescans
-    try {
-      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-        const tab = tabs && tabs[0];
-        if (!tab) { setCanFill(false); return; }
-        const hasMatchingCredential = checkUrlMatchesCredentials(tab.url, credentials);
-        const queryState = () => {
-          queryLoginState(tab.id, (resp) => {
-            setCanFill(!!(resp && resp.login) || hasMatchingCredential);
-          });
-        };
-        queryState();
-        setTimeout(queryState, 400);
-        setTimeout(queryState, 1200);
-      });
-    } catch (e) {}
   }
 
   function performToggleOff() {
     setAutofillEnabled(false);
     saveStorageData({ rf_autofill_enabled: false });
-    
-    // Log events
     logEvent(EventTypes.MANAGER_DISABLED);
     logEvent(EventTypes.VAULT_LOCKED);
-    
-    // Notify background immediately
-    try {
-      sendAutofillEnabled(false);
-    } catch (e) {}
-    
-    // Auto-lock the vault for privacy
-    setVaultLocked(true);
-    saveStorageData({ rf_vault_locked: true });
-    setStatusMessage("Autofill disabled — vault locked");
-    
-    setCanFill(false);
-    
-    // Clear PIN from memory in state and schedule clearing the encrypted
-    // session after a short delay. This gives a small grace window where
-    // a quick toggle back ON will not force the user to re-enter the PIN.
-    setCurrentPin(null);
+    sendAutofillEnabled(false);
+    // Lock now: a delayed timer would die with the popup and leave the session open.
+    clearSession();
     setPinUnlocked(false);
-    try {
-      if (sessionClearTimer.current) {
-        clearTimeout(sessionClearTimer.current);
-      }
-      // schedule clearing session after 30 seconds
-      sessionClearTimer.current = setTimeout(() => {
-        clearSession(() => {
-          sessionClearTimer.current = null;
-        });
-      }, 30 * 1000);
-    } catch (e) {}
+    setHomeRisk(null);
+    setStatusMessage("Autofill disabled — vault locked");
   }
 
   // Prefill the Add form with the current active tab's site/origin
@@ -472,7 +202,7 @@ export default function RFPasswordManagerPopup() {
           try {
             const u = new URL(tab.url);
             siteValue = `${u.origin}${u.pathname}`;
-          } catch (e) {
+          } catch {
             siteValue = '';
           }
         }
@@ -480,30 +210,26 @@ export default function RFPasswordManagerPopup() {
         setSiteRisk(null);
         setPage('add');
       });
-    } catch (e) {
+    } catch {
       setForm((prev) => ({ ...prev, site: '' }));
       setSiteRisk(null);
       setPage('add');
     }
   }
 
-  // Run phishing check after entering URL (on blur)
-  async function onCheckSite(urlRaw) {
+  // Run phishing check for the Add form. Stable identity so the form's debounce effect does not loop.
+  const onCheckSite = useCallback(async (urlRaw) => {
     const s = (urlRaw || "").trim();
     if (!s) { setSiteRisk(null); return; }
     if (!autofillEnabled) { setSiteRisk(null); return; }
-    let siteUrl = s;
-    if (!/^https?:\/\//i.test(siteUrl)) siteUrl = 'https://' + siteUrl;
+    const siteUrl = withScheme(s);
     try {
       setSiteChecking(true);
       const result = await queryLocalModel(siteUrl);
-      const riskScore = result.probability ?? 0;
-      const threshold = typeof result.threshold === 'number' ? result.threshold : 0.5;
+      const { score: riskScore, threshold, status } = classifyRisk(result);
       const percent = (riskScore * 100).toFixed(1);
       const thresholdPercent = (threshold * 100).toFixed(0);
-      const isPhishing = result.phishing_label
-        ? result.phishing_label === 'phishing'
-        : riskScore >= threshold;
+      const isPhishing = status === 'phishing';
 
       let message = '';
       if (isPhishing) {
@@ -518,7 +244,7 @@ export default function RFPasswordManagerPopup() {
 
       setSiteRisk({
         score: riskScore,
-        status: isPhishing ? 'phishing' : 'legit',
+        status,
         threshold,
         phishingLabel: result.phishing_label || null,
         features: result.feature_importance || {},
@@ -559,17 +285,18 @@ export default function RFPasswordManagerPopup() {
     } finally {
       setSiteChecking(false);
     }
-  }
+  }, [autofillEnabled]);
 
   // Check phishing status of the currently active tab and expose it on Home page
   async function checkActiveTabRisk() {
     try {
       if (!autofillEnabled) { setHomeRisk(null); return; }
       setHomeChecking(true);
+      const checkId = ++riskCheckId.current;
       chrome.tabs.query({ active: true, currentWindow: true }, async (tabs) => {
         try {
           const tab = tabs && tabs[0];
-          const tabUrl = (tab && tab.url) ? tab.url : '';
+          const tabUrl = tab?.url || '';
           if (!tabUrl) { setHomeRisk({ status: 'unknown', score: null, url: null }); setHomeChecking(false); return; }
 
           // Only check http/https pages
@@ -584,19 +311,12 @@ export default function RFPasswordManagerPopup() {
           try {
             const u = new URL(tabUrl);
             siteUrl = `${u.origin}${u.pathname}`;
-          } catch (e) {}
+          } catch { /* best effort */ }
 
           const result = await queryLocalModel(siteUrl);
-          const riskScore = result.probability ?? 0;
-          // Prefer phishing_label returned by server if available
-          let status;
-          if (result.phishing_label) {
-            status = result.phishing_label === 'phishing' ? 'phishing' : 'legit';
-          } else {
-            const threshold = typeof result.threshold === 'number' ? result.threshold : 0.5;
-            status = riskScore >= threshold ? 'phishing' : 'legit';
-          }
-          
+          const { score: riskScore, threshold, status } = classifyRisk(result);
+          if (checkId !== riskCheckId.current) return;
+
           // Log phishing detection or safe site verification
           if (status === 'phishing') {
             logEvent(EventTypes.PHISHING_DETECTED, {
@@ -610,12 +330,13 @@ export default function RFPasswordManagerPopup() {
             });
           }
           
-          setHomeRisk({ status, score: riskScore, url: siteUrl, threshold: result.threshold });
+          setHomeRisk({ status, score: riskScore, url: siteUrl, threshold, tabId: tab.id });
         } catch (err) {
           console.error('Home risk check failed:', err);
+          if (checkId !== riskCheckId.current) return;
           setHomeRisk({ status: 'error', score: null, url: null });
         } finally {
-          setHomeChecking(false);
+          if (checkId === riskCheckId.current) setHomeChecking(false);
         }
       });
     } catch (e) {
@@ -645,61 +366,32 @@ export default function RFPasswordManagerPopup() {
     if (!hasNumber) { setValidationAlert({ message: 'Password must include at least one number.', type: 'error' }); return; }
     if (!hasSpecial) { setValidationAlert({ message: 'Password must include at least one special character (e.g. !@#$%).', type: 'error' }); return; }
     
-    // If site hasn't been checked yet, trigger check now
-    if (s && !siteRisk && !siteChecking && autofillEnabled) {
-      setStatusMessage("⚠️ Checking site safety...");
-      await onCheckSite(s);
-      // After check completes, validation will happen on next render
-      return;
-    }
-    
-    // Block saving if currently checking
     if (siteChecking) {
       setStatusMessage("⚠️ Please wait for phishing check to complete...");
       return;
     }
-    
-    // Block saving if server is offline (no phishing check performed)
-    if (siteRisk && siteRisk.serverOffline) {
+    if (siteRisk?.serverOffline) {
       setStatusMessage("⚠️ Cannot save: ML Server is offline. Phishing detection required.");
       return;
     }
-    
-    // Block saving if site check failed but no serverOffline flag (error state)
-    if (s && !siteRisk && autofillEnabled) {
+    // No verdict yet, or the last check failed: run it and let the user press Save again.
+    if (typeof siteRisk?.score !== 'number') {
       setStatusMessage("⚠️ Phishing check required before saving.");
+      await onCheckSite(s);
       return;
     }
 
-    // Always try to get PIN from encrypted session storage first
     getSessionPin(async (pin) => {
       if (pin) {
-        // PIN retrieved successfully, update state and save
-        if (!currentPin) {
-          setCurrentPin(pin);
-        }
         await performSave(s, pin);
-      } else if (currentPin) {
-        // Fallback to state if session retrieval fails
-        await performSave(s, currentPin);
-      } else {
-        // No PIN available - this shouldn't happen if user is unlocked
-        // Try to recover by checking if still unlocked
-        isSessionUnlocked((unlocked) => {
-          if (!unlocked) {
-            // Session expired, need to re-authenticate
-            setPendingAction('saveCredential');
-            setPinPromptVisible(true);
-            setStatusMessage("Session expired. Please enter your PIN.");
-          } else {
-            // Session active but PIN missing - error state
-            setStatusMessage("Error: Unable to retrieve encryption key. Please reopen extension.");
-          }
-        });
+        return;
       }
+      pendingAction.current = 'saveCredential';
+      setPinPromptVisible(true);
+      setStatusMessage("Session expired. Please enter your PIN.");
     });
   }
-  
+
   async function performSave(s, pin) {
     try {
       // Defensive password complexity check in performSave as an extra
@@ -719,14 +411,7 @@ export default function RFPasswordManagerPopup() {
 
       // Do NOT trigger model detection here anymore.
       // We rely on the earlier on-blur check and simply save the credential.
-      let siteUrl = s;
-      if (!/^https?:\/\//i.test(siteUrl)) siteUrl = 'https://' + siteUrl;
-
-      let favicon = '';
-      try {
-        const u = new URL(siteUrl);
-        favicon = `${u.origin}/favicon.ico`;
-      } catch (e) { favicon = ''; }
+      const siteUrl = withScheme(s);
 
       let normalizedSite = form.site;
       try {
@@ -744,56 +429,26 @@ export default function RFPasswordManagerPopup() {
           }
         }
         normalizedSite = `${u2.origin}${pathname}`;
-      } catch (e) {}
+      } catch { /* keep the typed value */ }
 
       const newCred = {
         id: Date.now(),
         site: normalizedSite,
         username: form.username,
         password: form.password,
-        favicon: favicon,
         riskScore: siteRisk && typeof siteRisk.score === 'number' ? siteRisk.score : null,
         riskFactors: (siteRisk && siteRisk.features) || {}
       };
 
-      // ENCRYPT credential before storing
       const encryptedCred = await encryptCredential(newCred, pin);
-      console.log('[Save] Encrypted credential:', encryptedCred.id);
-      
-      // Load ENCRYPTED credentials from storage (not from state which has decrypted)
-      loadStorageData(['rf_creds'], async (res) => {
-        const storedEncryptedList = Array.isArray(res.rf_creds) ? res.rf_creds : [];
-        console.log('[Save] Loaded', storedEncryptedList.length, 'credentials from storage');
-        
-        // Add new encrypted credential to the beginning
-        const finalStorageList = [encryptedCred, ...storedEncryptedList];
-        persist(finalStorageList);
-        console.log('[Save] Saved', finalStorageList.length, 'credentials to storage');
-        
-        // NOW: Decrypt ALL credentials for display (including the new one)
-        console.log('[Save] Starting decryption with PIN available:', !!pin);
-        const decryptedForDisplay = [];
-        for (const cred of finalStorageList) {
-          if (cred.iv && cred.salt) {
-            try {
-              console.log('[Save] Decrypting credential:', cred.id);
-              const dec = await decryptCredential(cred, pin);
-              console.log('[Save] Decrypted successfully:', dec.site);
-              decryptedForDisplay.push(dec);
-            } catch (e) {
-              console.error('[Save] Decryption failed for', cred.id, ':', e);
-              decryptedForDisplay.push(cred); // Keep encrypted if fails
-            }
-          } else {
-            decryptedForDisplay.push(cred);
-          }
-        }
-        
-        console.log('[Save] Total decrypted:', decryptedForDisplay.length);
-        // Update display with ALL decrypted credentials
-        setCredentials(decryptedForDisplay);
+
+      // Prepend to the ENCRYPTED list in storage, never to the decrypted state
+      loadStorageData(['rf_creds'], (res) => {
+        persist([encryptedCred, ...(Array.isArray(res.rf_creds) ? res.rf_creds : [])]);
+        setCredentials((prev) => [newCred, ...prev]);
+        setLoadTrigger((prev) => prev + 1);
       });
-      
+
       // Log password saved event
       logEvent(EventTypes.PASSWORD_SAVED, {
         domain: normalizedSite,
@@ -824,6 +479,7 @@ export default function RFPasswordManagerPopup() {
       // Update UI state (decrypted list)
       const filteredDecrypted = credentials.filter((c) => c.id !== id);
       setCredentials(filteredDecrypted);
+      setLoadTrigger((prev) => prev + 1);
       
       // Log password deleted event
       if (deletedCred) {
@@ -836,57 +492,23 @@ export default function RFPasswordManagerPopup() {
     });
   }
 
-  async function onClearCorrupted() {
-    console.log('[Cleanup] Removing corrupted credentials from storage');
-    
-    loadStorageData(['rf_creds'], async (res) => {
-      const storedList = Array.isArray(res.rf_creds) ? res.rf_creds : [];
-      console.log('[Cleanup] Total stored credentials:', storedList.length);
-      
-      // Get PIN to test decryption
-      getSessionPin(async (pin) => {
-        if (!pin) {
-          setStatusMessage("PIN required to clean up data");
-          return;
-        }
-        
-        // Filter out credentials that fail decryption
-        const validCredentials = [];
-        let removedCount = 0;
-        
-        for (const cred of storedList) {
-          if (cred.iv && cred.salt) {
-            try {
-              await decryptCredential(cred, pin);
-              validCredentials.push(cred); // Keep valid encrypted credentials
-              console.log('[Cleanup] Valid credential:', cred.id);
-            } catch (error) {
-              removedCount++;
-              console.log('[Cleanup] Removing corrupted credential:', cred.id);
-            }
-          } else {
-            // Keep plaintext credentials (will be migrated)
-            validCredentials.push(cred);
-          }
-        }
-        
-        console.log('[Cleanup] Removed', removedCount, 'corrupted credentials');
-        console.log('[Cleanup] Keeping', validCredentials.length, 'valid credentials');
-        
-        // Save cleaned list
-        persist(validCredentials);
-        
-        // Reset tampered count and refresh display
+  function onClearCorrupted() {
+    getSessionPin((pin) => {
+      if (!pin) {
+        setStatusMessage("PIN required to clean up data");
+        return;
+      }
+      loadStorageData(['rf_creds'], async (res) => {
+        const list = Array.isArray(res.rf_creds) ? res.rf_creds : [];
+        const bad = new Set((await openVault(list, pin)).corrupted);
+        persist(list.filter((record) => !bad.has(record)));
+
         setTamperedCount(0);
-        setStatusMessage(`Cleaned ${removedCount} corrupted credential(s)`);
-        
-        // Log cleanup event
+        setStatusMessage(`Cleaned ${bad.size} corrupted credential(s)`);
         logEvent(EventTypes.SECURITY_THREAT, {
-          message: `Cleaned ${removedCount} corrupted credentials`,
+          message: `Cleaned ${bad.size} corrupted credentials`,
           action: 'removed'
         });
-        
-        // Trigger reload
         setLoadTrigger(prev => prev + 1);
       });
     });
@@ -940,11 +562,11 @@ export default function RFPasswordManagerPopup() {
         if (!resp.ok) {
           finalUrl = u.origin;
         }
-      } catch (e) {
+      } catch {
         // network or CORS error — fallback to origin
         finalUrl = u.origin;
       }
-    } catch (e) {
+    } catch {
       // Invalid URL — open a blank page instead of causing errors
       finalUrl = 'about:blank';
     }
@@ -953,69 +575,58 @@ export default function RFPasswordManagerPopup() {
   }
 
   function onFillCredential(cred) {
-    // Log autofill event
-    logEvent(EventTypes.PASSWORD_AUTOFILLED, {
-      domain: cred.site
-    });
-    
-    try {
-      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-        const tab = tabs && tabs[0];
-        let site = cred.site || "";
-        if (!/^https?:\/\//i.test(site)) site = "https://" + site;
+    const site = withScheme(cred.site);
+    const logFill = () => logEvent(EventTypes.PASSWORD_AUTOFILLED, { domain: cred.site });
+    const block = (verdict) => {
+      logEvent(EventTypes.AUTOFILL_BLOCKED, { domain: cred.site, reason: verdict });
+      setStatusMessage(verdict === 'phishing'
+        ? '🚫 Autofill blocked on a suspected phishing site.'
+        : '🚫 Autofill blocked: phishing check unavailable.');
+    };
 
-        if (tab && tab.id) {
-          queryLoginState(tab.id, (resp) => {
-            const tabIsLogin = !!(resp && resp.login);
-            if (tabIsLogin) {
-              fillCredential(tab.id, cred, () => {
-                setStatusMessage('Filling current tab...');
-              });
-              return;
-            }
+    chrome.tabs.query({ active: true, currentWindow: true }, async (tabs) => {
+      const tab = tabs?.[0];
+      if (!originOf(site)) {
+        setStatusMessage('Could not fill this page');
+        return;
+      }
 
-            try {
-              const tabUrl = tab.url || '';
-              const tabOrigin = new URL(tabUrl).origin;
-              const credOrigin = new URL(site).origin;
-              if (tabOrigin === credOrigin) {
-                fillCredential(tab.id, cred, () => {
-                  setStatusMessage('Filling current tab...');
-                });
-                return;
-              }
-            } catch (e) {}
+      // Fill the current tab only on the exact origin of the saved site; otherwise open that site.
+      const sameTab = !!tab?.id && originOf(tab.url) === originOf(site);
+      const target = new URL(sameTab ? tab.url : site);
+      setStatusMessage('Checking site before filling...');
+      const verdict = await checkBeforeFill(`${target.origin}${target.pathname}`);
+      if (verdict !== 'legit') {
+        block(verdict);
+        return;
+      }
 
-            openAndFill(site, cred);
-            setStatusMessage('Opening site and filling...');
-          });
+      if (!sameTab) {
+        openAndFill(site, cred);
+        logFill();
+        setStatusMessage('Opening site and filling...');
+        return;
+      }
+      fillCredential(tab.id, cred, (resp) => {
+        if (resp?.blocked) {
+          block('phishing');
+        } else if (resp?.ok) {
+          logFill();
+          setStatusMessage('Filled current tab');
         } else {
-          openAndFill(site, cred);
-          setStatusMessage('Opening site and filling...');
+          setStatusMessage('Could not fill this page');
         }
       });
-    } catch (e) {
-      let site = cred.site || "";
-      if (!/^https?:\/\//i.test(site)) site = "https://" + site;
-      openAndFill(site, cred);
-      setStatusMessage('Opening site and filling...');
-    }
+    });
   }
 
   // PIN Setup handler
-  const handlePinSetup = async (pin) => {
-    await savePin(pin, () => {
-      // Store PIN in React state
-      setCurrentPin(pin);
-      
+  const handlePinSetup = (pin) => {
+    savePin(pin, () => {
       setPinSetupRequired(false);
-      // Create encrypted session with PIN
       createSession(pin, () => {
         setPinUnlocked(true);
-        setLoadTrigger(prev => prev + 1); // Force reload credentials
         setStatusMessage("PIN set successfully");
-        
-        // Log PIN created event
         logEvent(EventTypes.PIN_CREATED);
       });
     });
@@ -1023,147 +634,36 @@ export default function RFPasswordManagerPopup() {
 
   // PIN Unlock handler
   const handlePinUnlock = async (pin, callback) => {
-    console.log('[PIN] handlePinUnlock called with PIN:', pin ? '****' : 'empty');
-    loadStorageData(['rf_pin_hash'], async (res) => {
-      console.log('[PIN] Loaded pin hash:', res.rf_pin_hash ? 'exists' : 'missing');
-      const isValid = await verifyPin(pin, res.rf_pin_hash);
-      
-      console.log('[PIN] Verification result:', isValid);
-      
-      if (isValid) {
-        console.log('[PIN] PIN correct, creating session...');
-        // Store PIN in React state
-        setCurrentPin(pin);
-        
-        // Log PIN verified event
-        logEvent(EventTypes.PIN_VERIFIED);
-        
-        // Create encrypted session with PIN
-        createSession(pin, () => {
-          console.log('[PIN] Session created, unlocking...');
-          setPinUnlocked(true);
-          // Ensure vault is explicitly unlocked and reload credentials immediately
-          setVaultLocked(false);
-          setPinPromptVisible(false);
-          setLoadTrigger(prev => prev + 1); // Force reload credentials after unlock
+    const result = await verifyPin(pin);
+    if (!result.ok) {
+      logEvent(EventTypes.PIN_FAILED);
+      callback(result);
+      return;
+    }
+    logEvent(EventTypes.PIN_VERIFIED);
+    createSession(pin, () => {
+      callback(result);
+      setPinUnlocked(true);
+      setPinPromptVisible(false);
+      setLoadTrigger(prev => prev + 1);
 
-          // Also proactively load and decrypt credentials immediately to update UI
-          try {
-            loadStorageData(["rf_creds", "rf_autofill_enabled", "rf_vault_locked"], async (res) => {
-              let list = Array.isArray(res.rf_creds) ? res.rf_creds : [];
-              // Decrypt if PIN available
-              if (list.length > 0) {
-                const decryptedList = [];
-                for (const cred of list) {
-                  if (cred.iv && cred.salt) {
-                    try {
-                      const d = await decryptCredential(cred, pin);
-                      decryptedList.push(d);
-                    } catch (e) {
-                      // keep original if decryption fails
-                      decryptedList.push(cred);
-                    }
-                  } else {
-                    decryptedList.push(cred);
-                  }
-                }
-                setCredentials(decryptedList);
-              } else {
-                setCredentials([]);
-              }
-
-              // If pending turnOn action, DON'T restore old autofill state
-              // Otherwise resolve stored autofill, falling back to current state if absent
-              if (window.__pendingAction !== 'turnOn') {
-                const storedAutofill = (typeof res.rf_autofill_enabled === 'boolean') ? res.rf_autofill_enabled : autofillEnabled;
-                setAutofillEnabled(storedAutofill);
-                if (typeof res.rf_vault_locked === 'boolean') {
-                  setVaultLocked(res.rf_vault_locked);
-                } else {
-                  setVaultLocked(!storedAutofill);
-                }
-              }
-            });
-          } catch (e) {
-            console.error('[PIN] Immediate load error', e);
-          }
-          
-          // Execute pending action after state updates
-          setTimeout(() => {
-            console.log('[PIN] Executing pending action:', window.__pendingAction);
-            if (window.__pendingAction === 'turnOn') {
-              window.__pendingAction = null;
-              console.log('[PIN] Calling performToggleOn()');
-              
-              // Explicitly set autofill state to ensure UI updates
-              setAutofillEnabled(true);
-              
-              // Then call performToggleOn for side effects (logging, storage, background notify)
-              performToggleOn();
-              setStatusMessage("Autofill enabled — vault unlocked");
-            } else {
-              setStatusMessage("Unlocked");
-            }
-            
-            // Execute pending save action if any
-            if (pendingAction === 'saveCredential') {
-              setPendingAction(null);
-              // Re-trigger save now that we have PIN
-              document.querySelector('form')?.requestSubmit();
-            }
-          }, 50);
-        });
-      } else {
-        console.log('[PIN] PIN incorrect');
-        // Log PIN failed event
-        logEvent(EventTypes.PIN_FAILED);
+      const pending = pendingAction.current;
+      pendingAction.current = null;
+      if (pending === 'turnOn') performToggleOn();
+      else setStatusMessage("Unlocked");
+      if (pending === 'saveCredential') {
+        setTimeout(() => document.querySelector('.add-form form')?.requestSubmit(), 50);
       }
-      
-      callback(isValid);
     });
   };
 
-  // Auto-lock on popup close (cleanup)
+  // Keep the session alive while the popup is open and unlocked
   useEffect(() => {
-    return () => {
-      // Clear session when popup closes
-      clearSession();
-    };
-  }, []);
-
-  // Keep session alive while unlocked: extend expiry every minute
-  useEffect(() => {
-    if (!pinUnlocked) {
-      // If not unlocked, ensure no background extender is running
-      try {
-        if (sessionClearTimer.current) {
-          clearInterval(sessionClearTimer.current);
-          sessionClearTimer.current = null;
-        }
-      } catch (e) {}
-      return;
-    }
-
-    // Immediately extend session once unlocked
-    try { extendSession(() => {}); } catch (e) {}
-
-    // Then extend periodically to prevent 5-minute expiry while active
-    try {
-      const id = setInterval(() => {
-        extendSession(() => {});
-      }, 60 * 1000); // every 60 seconds
-      sessionClearTimer.current = id;
-    } catch (e) {}
-
-    // Cleanup when locking or unmounting
-    return () => {
-      try {
-        if (sessionClearTimer.current) {
-          clearInterval(sessionClearTimer.current);
-          sessionClearTimer.current = null;
-        }
-      } catch (e) {}
-    };
+    if (!pinUnlocked) return undefined;
+    const keepAlive = () => extendSession((alive) => { if (!alive) setPinUnlocked(false); });
+    keepAlive();
+    const id = setInterval(keepAlive, 60 * 1000);
+    return () => clearInterval(id);
   }, [pinUnlocked]);
 
   return (
@@ -1193,7 +693,10 @@ export default function RFPasswordManagerPopup() {
       {pinPromptVisible && !pinSetupRequired && (
         <PinPrompt 
           onUnlock={handlePinUnlock} 
-          onCancel={() => setPinPromptVisible(false)}
+          onCancel={() => {
+            pendingAction.current = null;
+            setPinPromptVisible(false);
+          }}
         />
       )}
 
@@ -1202,7 +705,7 @@ export default function RFPasswordManagerPopup() {
           <button
             className={`btn-circle ${autofillEnabled ? "on" : "off"}`}
             onClick={toggleAutofill}
-            aria-pressed={autofillEnabled}
+            aria-pressed={!!autofillEnabled}
             title={autofillEnabled ? "Disable detection & autofill" : "Enable detection & autofill"}
           >
             <PowerIcon />
@@ -1234,8 +737,8 @@ export default function RFPasswordManagerPopup() {
       {page === "vault" && (
         <VaultPage
           vaultLocked={vaultLocked}
-          credentials={filtered}
-          canFill={canFill}
+          onUnlock={autofillEnabled ? () => setPinPromptVisible(true) : null}
+          credentials={credentials}
           currentTabUrl={currentTabUrl}
           checkUrlMatch={checkUrlMatchesCredentials}
           revealedId={revealedId}

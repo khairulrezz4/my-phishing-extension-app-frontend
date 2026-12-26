@@ -33,7 +33,7 @@ jobs:
       working-directory: rf-password-manager
       install-command: npm ci
       build-command: npm run build
-      skip-tests: true
+      test-command: npm test
       artifact-path: rf-password-manager/dist
       artifact-name: rf-password-manager-dist
       codeql-languages: javascript-typescript

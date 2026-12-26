@@ -15,6 +15,7 @@ export const EventTypes = {
   PHISHING_DETECTED: 'phishing_detected',
   SITE_VERIFIED_SAFE: 'site_verified_safe',
   AUTOFILL_BLOCKED: 'autofill_blocked',
+  SECURITY_THREAT: 'security_threat',
   
   // Authentication events
   PIN_CREATED: 'pin_created',
@@ -228,6 +229,7 @@ function formatEventName(eventType) {
     'phishing_detected': 'PHISHING DETECTED',
     'site_verified_safe': 'Site Verified Safe',
     'autofill_blocked': 'Autofill Blocked',
+    'security_threat': 'Security Threat',
     'pin_created': 'PIN Created',
     'pin_verified': 'PIN Verified',
     'pin_failed': 'PIN Failed',

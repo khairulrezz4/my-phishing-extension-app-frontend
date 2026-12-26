@@ -1,183 +1,150 @@
 // src/utils/pinAuth.js
+import { PBKDF2_ITERATIONS, generateSalt, arrayBufferToHex, hexToUint8Array } from './encryption.js';
 
-/**
- * Simple hash function for PIN (SHA-256 via Web Crypto API)
- */
-export async function hashPin(pin) {
-  const encoder = new TextEncoder();
-  const data = encoder.encode(pin);
-  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+const PIN_VERIFIER_KEY = 'rf_pin_verifier';
+const LEGACY_PIN_HASH_KEY = 'rf_pin_hash'; // unsalted SHA-256, upgraded on next unlock
+const SESSION_KEY = 'rf_pin_session';
+const SESSION_DURATION_MINUTES = 30;
+const PIN_FAILURES_KEY = 'rf_pin_failures';
+export const MAX_PIN_ATTEMPTS = 5;
+export const PIN_LOCKOUT_MS = 15 * 60 * 1000;
+
+const localGet = (keys) => new Promise((resolve) => chrome.storage.local.get(keys, resolve));
+const localSet = (items) => new Promise((resolve) => chrome.storage.local.set(items, resolve));
+// chrome.storage.session lives in memory only and is not exposed to content scripts.
+const sessionArea = () => chrome.storage.session;
+
+async function pbkdf2Hex(pin, salt) {
+  const material = await crypto.subtle.importKey('raw', new TextEncoder().encode(pin), { name: 'PBKDF2' }, false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' }, material, 256);
+  return arrayBufferToHex(bits);
+}
+
+async function legacyHash(pin) {
+  return arrayBufferToHex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(pin)));
+}
+
+async function matchesStoredPin(pin) {
+  const res = await localGet([PIN_VERIFIER_KEY, LEGACY_PIN_HASH_KEY]);
+  const verifier = res[PIN_VERIFIER_KEY];
+  if (verifier) {
+    return (await pbkdf2Hex(pin, hexToUint8Array(verifier.salt))) === verifier.hash;
+  }
+  if (res[LEGACY_PIN_HASH_KEY] && (await legacyHash(pin)) === res[LEGACY_PIN_HASH_KEY]) {
+    await new Promise((resolve) => savePin(pin, resolve));
+    return true;
+  }
+  return false;
 }
 
 /**
- * Verify PIN against stored hash
+ * Check a PIN, counting failures on disk so closing the popup does not reset them.
+ * A correct legacy PIN is re-saved in the salted format.
+ * @returns {Promise<{ ok: boolean, attempts: number, lockedUntil: number }>}
  */
-export async function verifyPin(pin, storedHash) {
-  const pinHash = await hashPin(pin);
-  return pinHash === storedHash;
+export function verifyPin(pin) {
+  const result = verifyQueue.then(() => checkAndCount(pin));
+  verifyQueue = result.catch(() => {});
+  return result;
+}
+
+let verifyQueue = Promise.resolve();
+
+async function checkAndCount(pin) {
+  const stored = (await localGet([PIN_FAILURES_KEY]))[PIN_FAILURES_KEY] || { attempts: 0, lockedUntil: 0 };
+  if (Date.now() < stored.lockedUntil) return { ok: false, ...stored };
+
+  if (await matchesStoredPin(pin)) {
+    await localSet({ [PIN_FAILURES_KEY]: { attempts: 0, lockedUntil: 0 } });
+    return { ok: true, attempts: 0, lockedUntil: 0 };
+  }
+
+  // An expired lockout starts a fresh round of attempts.
+  const attempts = (stored.lockedUntil ? 0 : stored.attempts) + 1;
+  const lockedUntil = attempts >= MAX_PIN_ATTEMPTS ? Date.now() + PIN_LOCKOUT_MS : 0;
+  await localSet({ [PIN_FAILURES_KEY]: { attempts, lockedUntil } });
+  return { ok: false, attempts, lockedUntil };
+}
+
+export async function getPinLockedUntil() {
+  return (await localGet([PIN_FAILURES_KEY]))[PIN_FAILURES_KEY]?.lockedUntil || 0;
 }
 
 /**
  * Check if PIN is set up
  */
 export function isPinSetup(callback) {
-  chrome.storage.local.get(['rf_pin_hash'], (res) => {
-    callback(!!res.rf_pin_hash);
+  // Older versions kept an obfuscated session PIN on disk; drop it.
+  chrome.storage.local.remove([SESSION_KEY]);
+  chrome.storage.local.get([PIN_VERIFIER_KEY, LEGACY_PIN_HASH_KEY], (res) => {
+    callback(!!(res[PIN_VERIFIER_KEY] || res[LEGACY_PIN_HASH_KEY]));
   });
 }
 
 /**
- * Save PIN hash
+ * Save a salted PBKDF2 verifier for the PIN
  */
 export async function savePin(pin, callback) {
-  const hash = await hashPin(pin);
-  chrome.storage.local.set({ rf_pin_hash: hash }, callback);
+  const salt = generateSalt();
+  const hash = await pbkdf2Hex(pin, salt);
+  await localSet({ [PIN_VERIFIER_KEY]: { salt: arrayBufferToHex(salt), hash } });
+  chrome.storage.local.remove([LEGACY_PIN_HASH_KEY], callback);
+}
+
+function readSession(callback) {
+  sessionArea().get([SESSION_KEY], (res) => {
+    const session = res && res[SESSION_KEY];
+    if (!session) return callback(null);
+    if (Date.now() > session.expiry) {
+      sessionArea().remove([SESSION_KEY]);
+      return callback(null);
+    }
+    callback(session);
+  });
 }
 
 /**
  * Session management - check if unlocked
  */
 export function isSessionUnlocked(callback) {
-  chrome.storage.local.get(['rf_pin_session'], (res) => {
-    if (!res.rf_pin_session) {
-      callback(false);
-      return;
-    }
-    
-    const { expiry } = res.rf_pin_session;
-    const now = Date.now();
-    
-    if (now > expiry) {
-      // Session expired
-      chrome.storage.local.remove(['rf_pin_session']);
-      callback(false);
-    } else {
-      callback(true);
-    }
-  });
+  readSession((session) => callback(!!session));
 }
 
 /**
- * Derive a simple XOR cipher key from extension ID (browser-specific)
- */
-function getSessionKey() {
-  const extId = chrome.runtime.id;
-  let key = 0;
-  for (let i = 0; i < extId.length; i++) {
-    key ^= extId.charCodeAt(i) * (i + 1);
-  }
-  return key;
-}
-
-/**
- * Simple XOR encryption for session PIN (obfuscation, not strong encryption)
- */
-function encryptSessionPin(pin) {
-  const key = getSessionKey();
-  const bytes = [];
-  for (let i = 0; i < pin.length; i++) {
-    bytes.push(pin.charCodeAt(i) ^ ((key + i) % 256));
-  }
-  // Convert bytes array to hex string (safer than base64 for binary data)
-  return bytes.map(b => b.toString(16).padStart(2, '0')).join('');
-}
-
-/**
- * Decrypt session PIN
- */
-function decryptSessionPin(encrypted) {
-  try {
-    const key = getSessionKey();
-    // Convert hex string back to bytes
-    const bytes = [];
-    for (let i = 0; i < encrypted.length; i += 2) {
-      bytes.push(parseInt(encrypted.substr(i, 2), 16));
-    }
-    // XOR decrypt
-    let decrypted = '';
-    for (let i = 0; i < bytes.length; i++) {
-      decrypted += String.fromCharCode(bytes[i] ^ ((key + i) % 256));
-    }
-    return decrypted;
-  } catch (e) {
-    return null;
-  }
-}
-
-/**
- * Create session after successful PIN entry with encrypted PIN.
+ * Create session after successful PIN entry.
  * SESSION_DURATION_MINUTES controls how long the session remains valid.
  */
-const SESSION_DURATION_MINUTES = 30; // default session duration (minutes)
-
 export function createSession(pin, callback) {
-  const expiry = Date.now() + (SESSION_DURATION_MINUTES * 60 * 1000); // minutes -> ms
-  const encryptedPin = encryptSessionPin(pin);
-  
-  // Use chrome.storage.local for persistence across popup close/reopen
-  chrome.storage.local.set({ 
-    rf_pin_session: { expiry, ep: encryptedPin } 
-  }, () => {
-    if (chrome.runtime.lastError) {
-    }
+  const expiry = Date.now() + SESSION_DURATION_MINUTES * 60 * 1000;
+  sessionArea().set({ [SESSION_KEY]: { expiry, pin } }, () => {
     if (callback) callback();
   });
 }
 
 /**
- * Get decrypted PIN from current session
+ * Get PIN from current session
  */
 export function getSessionPin(callback) {
-  chrome.storage.local.get(['rf_pin_session'], (res) => {
-    if (chrome.runtime.lastError) {
-      callback(null);
-      return;
-    }
-    
-    if (!res.rf_pin_session) {
-      callback(null);
-      return;
-    }
-    
-    const { expiry, ep } = res.rf_pin_session;
-    const now = Date.now();
-    
-    if (now > expiry) {
-      // Session expired
-      chrome.storage.local.remove(['rf_pin_session']);
-      callback(null);
-    } else {
-      if (!ep) {
-        callback(null);
-        return;
-      }
-      const pin = decryptSessionPin(ep);
-      if (!pin) {
-      } else {
-      }
-      callback(pin);
-    }
-  });
+  readSession((session) => callback(session?.pin || null));
 }
 
 /**
  * Clear session (lock)
  */
 export function clearSession(callback) {
-  chrome.storage.local.remove(['rf_pin_session'], callback);
+  sessionArea().remove([SESSION_KEY], callback);
 }
 
 /**
- * Extend session expiry (reset 5-minute timer)
+ * Extend session expiry (reset the SESSION_DURATION_MINUTES timer).
+ * The callback receives false when there is no live session left.
  */
 export function extendSession(callback) {
   getSessionPin((pin) => {
     if (pin) {
-      createSession(pin, callback);
+      createSession(pin, () => callback(true));
     } else {
-      callback();
+      callback(false);
     }
   });
 }

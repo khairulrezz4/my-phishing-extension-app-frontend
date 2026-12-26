@@ -1,6 +1,4 @@
 // public/detectLogin.js
-console.log('[detectLogin v2] loaded');
-
 (function () {
   function isVisible(el) {
     if (!el) return false;
@@ -60,7 +58,6 @@ console.log('[detectLogin v2] loaded');
     const res = scorePage();
     const login = res.score >= 3;
     try {
-      console.log('[detectLogin v2] score:', res.score, 'pwCount:', res.pwCount, 'userFound:', res.userFound, 'login?', login);
       if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
         chrome.runtime.sendMessage({ type: 'login-detection', login }, () => {
           if (chrome.runtime.lastError) {

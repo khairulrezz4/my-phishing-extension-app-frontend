@@ -11,7 +11,72 @@ const phishingState = {};
 // Global switch for detection & autofill; default true
 let autofillEnabled = true;
 
+// Only extension pages (the popup) may command the worker; content scripts only report detections.
+function isExtensionPage(sender) {
+  return sender?.id === chrome.runtime.id && !!sender.url?.startsWith(`chrome-extension://${chrome.runtime.id}/`);
+}
+
+function originOf(site) {
+  try {
+    return new URL(/^https?:\/\//i.test(site) ? site : `https://${site}`).origin;
+  } catch {
+    return null;
+  }
+}
+
+// Runs inside the page, so it must stay self-contained. Frames on any other origin get nothing.
+function fillFields(cred, expectedOrigin) {
+  try {
+    if (self.origin !== expectedOrigin) return { ok: false, reason: 'origin-mismatch' };
+
+    function setNativeValue(el, value) {
+      const last = el.value;
+      el.focus && el.focus();
+      const setter = Object.getOwnPropertyDescriptor(el.constructor.prototype, 'value')?.set;
+      if (setter) setter.call(el, value);
+      else el.value = value;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      if (last !== value) el.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+
+    function queryAllDeep(selector, root = document) {
+      const results = Array.from(root.querySelectorAll(selector));
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, null, false);
+      let node;
+      while ((node = walker.nextNode())) {
+        if (node.shadowRoot) {
+          try { results.push(...queryAllDeep(selector, node.shadowRoot)); } catch { /* closed root */ }
+        }
+      }
+      return results;
+    }
+
+    const passSelectors = ['input[type="password"]','input[name*=pass]','input[id*=pass]','input[placeholder*=pass]'];
+    const userSelectors = ['input[type="email"]','input[name*=user]','input[name*=email]','input[id*=user]','input[id*=email]','input[placeholder*=user]','input[placeholder*=email]','input[type="text"]'];
+    const pass = passSelectors.flatMap(sel => queryAllDeep(sel)).find(el => el.offsetParent);
+    const user = userSelectors.flatMap(sel => queryAllDeep(sel)).find(el => el.offsetParent);
+    if (!user && !pass) return { ok: false, reason: 'no-fields' };
+    if (user) setNativeValue(user, cred.username || '');
+    if (pass) setNativeValue(pass, cred.password || '');
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: e && e.message };
+  }
+}
+
+function injectCredential(tabId, credential, origin, done) {
+  chrome.scripting.executeScript(
+    { target: { tabId, allFrames: true }, func: fillFields, args: [credential, origin] },
+    done
+  );
+}
+
 // Initialize from storage
+// Content scripts run beside page code and never need the vault. Not every Chrome version supports this.
+try {
+  chrome.storage?.local?.setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' })?.catch(() => {});
+} catch { /* unsupported */ }
+
 try {
   chrome.storage?.local?.get(['rf_autofill_enabled'], (res) => {
     if (typeof res?.rf_autofill_enabled === 'boolean') {
@@ -31,7 +96,7 @@ try {
       }
     }
   });
-} catch (e) {}
+} catch { /* best effort */ }
 
 function computeTabLogin(tabId) {
   const state = tabState[tabId];
@@ -67,11 +132,16 @@ function setBadge(tabId, login) {
       chrome.action.setBadgeText({ text: '', tabId });
       chrome.action.setTitle({ title: 'Password Manager', tabId });
     }
-  } catch (e) {}
+  } catch { /* best effort */ }
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg) return;
+
+  if (msg.type !== 'login-detection' && !isExtensionPage(sender)) {
+    sendResponse({ ok: false, error: 'forbidden' });
+    return;
+  }
 
   // 0) allow popup to set autofill enabled/disabled immediately
   if (msg.type === 'set-autofill-enabled') {
@@ -91,12 +161,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             chrome.scripting.executeScript({
               target: { tabId: tab.id, allFrames: true },
               func: () => {
-                try { window.dispatchEvent(new Event('focus')); } catch (e) {}
+                try { window.dispatchEvent(new Event('focus')); } catch { /* best effort */ }
               }
             });
           }
         });
-      } catch (e) {}
+      } catch { /* best effort */ }
     }
     sendResponse && sendResponse({ ok: true, enabled: autofillEnabled });
     return true;
@@ -120,14 +190,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return;
   }
 
-  // 2) query from popup about a tab's login state
-  if (msg.type === 'query-login-state') {
-    const tabId = msg.tabId;
-    const login = autofillEnabled && computeTabLogin(tabId);
-    sendResponse({ login });
-    return true;
-  }
-
   // 2b) Update phishing status from popup
   if (msg.type === 'update-phishing-status') {
     const { tabId, status, score, threshold } = msg;
@@ -143,61 +205,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // 3) inject autofill into existing tab
   if (msg.action === 'fill_in_tab') {
     const { tabId, credential } = msg;
-    if (!tabId || !credential) return;
-    if (!autofillEnabled) { sendResponse && sendResponse({ ok: false, disabled: true }); return true; }
+    const origin = originOf(credential?.site || '');
+    if (!tabId || !origin) { sendResponse({ ok: false }); return; }
+    if (!autofillEnabled) { sendResponse({ ok: false, disabled: true }); return; }
+    if (phishingState[tabId]?.status === 'phishing') { sendResponse({ ok: false, blocked: true }); return; }
 
-    chrome.scripting.executeScript(
-      {
-        target: { tabId, allFrames: true },
-        func: (cred) => {
-          try {
-            function setNativeValue(el, value) {
-              const last = el.value;
-              el.focus && el.focus();
-              const setter = Object.getOwnPropertyDescriptor(el.constructor.prototype, 'value')?.set;
-              if (setter) setter.call(el, value);
-              else el.value = value;
-              el.dispatchEvent(new Event('input', { bubbles: true }));
-              if (last !== value) el.dispatchEvent(new Event('change', { bubbles: true }));
-            }
-
-            function queryAllDeep(selector, root = document) {
-              const results = Array.from(root.querySelectorAll(selector));
-              const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, null, false);
-              let node;
-              while ((node = walker.nextNode())) {
-                if (node.shadowRoot) {
-                  try { results.push(...queryAllDeep(selector, node.shadowRoot)); } catch (e) {}
-                }
-              }
-              return results;
-            }
-
-            function findFields() {
-              const passSelectors = ['input[type="password"]','input[name*=pass]','input[id*=pass]','input[placeholder*=pass]'];
-              const userSelectors = ['input[type="email"]','input[name*=user]','input[name*=email]','input[id*=user]','input[id*=email]','input[placeholder*=user]','input[placeholder*=email]','input[type="text"]'];
-              const pass = passSelectors.flatMap(sel => queryAllDeep(sel)).find(el => el.offsetParent);
-              const user = userSelectors.flatMap(sel => queryAllDeep(sel)).find(el => el.offsetParent);
-              return { user, pass };
-            }
-
-            const { user, pass } = findFields();
-            if (!user && !pass) return { ok: false, reason: 'no-fields' };
-            if (user) setNativeValue(user, cred.username || '');
-            if (pass) setNativeValue(pass, cred.password || '');
-            return { ok: true };
-          } catch (e) { return { ok: false, error: e && e.message }; }
-        },
-        args: [credential]
-      },
-      (results) => {
-        if (chrome.runtime.lastError) {
-          if (sendResponse) sendResponse({ ok: false, error: chrome.runtime.lastError.message });
-          return;
-        }
-        if (sendResponse) sendResponse({ ok: true });
+    injectCredential(tabId, credential, origin, (results) => {
+      if (chrome.runtime.lastError) {
+        sendResponse({ ok: false, error: chrome.runtime.lastError.message });
+        return;
       }
-    );
+      sendResponse({ ok: !!results?.some((r) => r?.result?.ok) });
+    });
 
     return true;
   }
@@ -205,8 +224,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // 4) open a new tab and autofill it
   if (msg.action === 'open_and_fill') {
     const { siteUrl, credential } = msg;
-    if (!siteUrl || !credential) return;
-    if (!autofillEnabled) { return; }
+    const origin = originOf(credential?.site || '');
+    if (!siteUrl || !origin || originOf(siteUrl) !== origin || !autofillEnabled) return;
 
     chrome.tabs.create({ url: siteUrl }, (tab) => {
       if (!tab || !tab.id) return;
@@ -214,60 +233,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       // wait until the tab finishes loading before injecting
       const onUpdated = (updatedTabId, changeInfo) => {
-        if (updatedTabId !== tabId) return;
-        if (changeInfo.status && (changeInfo.status === 'complete' || changeInfo.status === 'loading')) {
-          // inject autofill and then remove listener
-          try {
-            chrome.scripting.executeScript({
-              target: { tabId, allFrames: true },
-              func: (cred) => {
-                try {
-                  function setNativeValue(el, value) {
-                    const last = el.value;
-                    el.focus && el.focus();
-                    const setter = Object.getOwnPropertyDescriptor(el.constructor.prototype, 'value')?.set;
-                    if (setter) setter.call(el, value);
-                    else el.value = value;
-                    el.dispatchEvent(new Event('input', { bubbles: true }));
-                    if (last !== value) el.dispatchEvent(new Event('change', { bubbles: true }));
-                  }
-
-                  function queryAllDeep(selector, root = document) {
-                    const results = Array.from(root.querySelectorAll(selector));
-                    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, null, false);
-                    let node;
-                    while ((node = walker.nextNode())) {
-                      if (node.shadowRoot) {
-                        try { results.push(...queryAllDeep(selector, node.shadowRoot)); } catch (e) {}
-                      }
-                    }
-                    return results;
-                  }
-
-                  function findFields() {
-                    const passSelectors = ['input[type="password"]','input[name*=pass]','input[id*=pass]','input[placeholder*=pass]'];
-                    const userSelectors = ['input[type="email"]','input[name*=user]','input[name*=email]','input[id*=user]','input[id*=email]','input[placeholder*=user]','input[placeholder*=email]','input[type="text"]'];
-                    const pass = passSelectors.flatMap(sel => queryAllDeep(sel)).find(el => el.offsetParent);
-                    const user = userSelectors.flatMap(sel => queryAllDeep(sel)).find(el => el.offsetParent);
-                    return { user, pass };
-                  }
-
-                  const { user, pass } = findFields();
-                  if (user) setNativeValue(user, cred.username || '');
-                  if (pass) setNativeValue(pass, cred.password || '');
-                } catch (e) {}
-              },
-              args: [credential]
-            });
-          } catch (e) {}
-          chrome.tabs.onUpdated.removeListener(onUpdated);
-        }
+        if (updatedTabId !== tabId || changeInfo.status !== 'complete') return;
+        chrome.tabs.onUpdated.removeListener(onUpdated);
+        injectCredential(tabId, credential, origin, () => void chrome.runtime.lastError);
       };
 
       chrome.tabs.onUpdated.addListener(onUpdated);
     });
-
-    return;
   }
 });
 
@@ -284,4 +256,4 @@ try {
     delete tabState[tabId];
     delete phishingState[tabId];
   });
-} catch (e) {}
+} catch { /* best effort */ }

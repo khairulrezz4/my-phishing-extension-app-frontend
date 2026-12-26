@@ -5,7 +5,7 @@ Chrome extension (password manager with phishing risk checks). Split from `Machi
 ## Layout
 
 - `rf-password-manager/`: the extension (React + Vite). Run commands from this folder.
-  - `npm ci`, `npm run build` (output `dist/`), `npm run lint`, `npm run dev`.
+  - `npm ci`, `npm run build` (output `dist/`), `npm run lint`, `npm test`, `npm run dev`.
   - `src/utils/api.js` and `public/manifest.json` call the backend at `http://127.0.0.1:5000`. Change both together.
 - `extension-prototype-v0.1/`: old prototype, kept for reference. Do not extend it.
 - `TESTING_EXECUTION_GUIDE.md`: manual test steps.

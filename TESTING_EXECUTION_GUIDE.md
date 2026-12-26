@@ -222,6 +222,19 @@ VERIFY:
 - ✅ Dropdown is empty or shows warning
 ```
 
+#### Test FT014b: Auto-fill Blocked While Server Is Offline
+```
+STEPS:
+1. Save a credential, open its login page, open the extension vault
+2. Stop the Flask server
+3. Click "Fill"
+
+VERIFY:
+✅ Login fields stay empty
+✅ Message: "🚫 Autofill blocked: phishing check unavailable."
+✅ Restarting the server and clicking "Fill" fills the fields
+```
+
 #### Test FT015: Login Form Detection
 ```
 STEPS:
@@ -347,63 +360,21 @@ To fix this security vulnerability:
 - Fails confidentiality requirements
 ```
 
-#### Test CONF002: PIN Stored as Hash
+#### Test CONF002: PIN Stored as Salted Verifier
 ```
 STEPS:
-1. Ensure PIN is set up:
-   - If first time, set PIN: 1234
-   - If already set, note your PIN
-
-2. Open Chrome DevTools (F12):
-   - Go to Application tab
-   - Left sidebar: Storage → Local Storage
-   - Click extension ID
-
-3. Find PIN storage:
-   - Look for key: "rf_pin_hash" or "pinHash"
-   - Click on that row
-   - Examine the value
-
-4. Verify hash characteristics:
-   - Copy the hash value
-   - Count characters (should be 64 characters)
-   - Check format: hexadecimal (0-9, a-f only)
+1. Ensure PIN is set up (if first time, set PIN: 1234)
+2. Open DevTools on the popup -> Application -> Extension storage -> Local
+3. Find the key "rf_pin_verifier"
 
 VERIFY:
-✅ Hash format is correct:
-   - Length: exactly 64 characters
-   - Contains only: 0-9 and a-f (hexadecimal)
-   - Example: "03ac674216f3e15c761ee1a5e255f067953623c8b388b4459e13f978d7c846f4"
-   
-✅ NOT your actual PIN:
-   - If PIN is "1234", hash should NOT be "1234"
-   - Hash should be long random-looking string
-   
-✅ Verify one-way hashing:
-   - Try online SHA-256 calculator: https://emn178.github.io/online-tools/sha256.html
-   - Input: your PIN (e.g., "1234")
-   - Compare output with stored hash
-   - Should be DIFFERENT (because salt is added)
-   
-✅ Verify deterministic behavior:
-   - Clear storage: Right-click → Clear
-   - Set same PIN again: 1234
-   - Check new hash
-   - Should be DIFFERENT from before (random salt each time)
-
-EXAMPLE:
-PIN: "1234"
-Stored Hash: "a4d7b3f2e8c9d5e1f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9"
-✅ Cannot reverse this to get "1234"
-✅ Even with hash, attacker cannot login
-
-TAKE SCREENSHOT:
-📸 DevTools showing pinHash with 64-character hex string
-   File name: "CONF002_pin_hash.png"
-
-RESULT: ✅ PASS if hash is 64-char hex and not plaintext PIN
+- Value is { "salt": <32 hex chars>, "hash": <64 hex chars> } (PBKDF2-SHA256, 100,000 iterations)
+- The PIN itself appears nowhere in Local or Session storage under Local
+- "rf_pin_hash" (old unsalted SHA-256) is absent after one successful unlock
+- Setting the same PIN on a fresh profile gives a different hash
 ```
 
+---
 #### Test CONF003: Unique IV Per Credential
 ```
 STEPS:

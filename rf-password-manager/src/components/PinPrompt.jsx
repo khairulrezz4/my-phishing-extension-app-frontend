@@ -1,10 +1,24 @@
 // src/components/PinPrompt.jsx
-import React, { useState } from "react";
+import { useEffect, useState } from "react";
+import { MAX_PIN_ATTEMPTS, PIN_LOCKOUT_MS, getPinLockedUntil } from "../utils/pinAuth";
 
 export default function PinPrompt({ onUnlock, onCancel }) {
   const [pin, setPin] = useState("");
   const [error, setError] = useState("");
-  const [attempts, setAttempts] = useState(0);
+  const [lockedUntil, setLockedUntil] = useState(0);
+  const [now, setNow] = useState(() => Date.now());
+  const remaining = Math.max(0, lockedUntil - now);
+  const locked = remaining > 0;
+
+  useEffect(() => {
+    getPinLockedUntil().then(setLockedUntil);
+  }, []);
+
+  useEffect(() => {
+    if (!locked) return undefined;
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [locked]);
 
   const handleSubmit = (e) => {
     e.preventDefault();
@@ -15,25 +29,16 @@ export default function PinPrompt({ onUnlock, onCancel }) {
       return;
     }
 
-    onUnlock(pin, (success) => {
-      if (success) {
-        setPin("");
-        setAttempts(0);
-      } else {
-        const newAttempts = attempts + 1;
-        setAttempts(newAttempts);
-        setError(`Incorrect PIN (${newAttempts}/3 attempts)`);
-        setPin("");
-        
-        if (newAttempts >= 3) {
-          setError("Too many failed attempts. Please try again later.");
-          setTimeout(() => {
-            onCancel();
-          }, 2000);
-        }
-      }
+    onUnlock(pin, ({ ok, attempts, lockedUntil: until }) => {
+      setPin("");
+      if (ok) return;
+      setNow(Date.now());
+      setLockedUntil(until);
+      if (!until) setError(`Incorrect PIN. Attempt ${attempts}/${MAX_PIN_ATTEMPTS}`);
     });
   };
+
+  const countdown = `${Math.floor(remaining / 60000)}:${String(Math.floor(remaining / 1000) % 60).padStart(2, "0")}`;
 
   return (
     <div className="pin-prompt-overlay">
@@ -50,26 +55,25 @@ export default function PinPrompt({ onUnlock, onCancel }) {
             value={pin}
             onChange={(e) => setPin(e.target.value)}
             placeholder="Enter PIN"
+            aria-label="PIN"
             maxLength={6}
             autoFocus
-            disabled={attempts >= 3}
+            disabled={locked}
           />
 
-          {error && <div className="pin-error">{error}</div>}
+          {locked ? (
+            <div className="pin-error" role="alert">
+              Too many attempts. Locked for {PIN_LOCKOUT_MS / 60000} minutes ({countdown} left)
+            </div>
+          ) : (
+            error && <div className="pin-error" role="alert">{error}</div>
+          )}
 
           <div className="pin-prompt-actions">
-            <button 
-              type="button" 
-              className="btn-muted small" 
-              onClick={onCancel}
-            >
+            <button type="button" className="btn-muted small" onClick={onCancel}>
               Cancel
             </button>
-            <button 
-              type="submit" 
-              className="btn-primary small"
-              disabled={attempts >= 3}
-            >
+            <button type="submit" className="btn-primary small" disabled={locked}>
               Unlock
             </button>
           </div>
