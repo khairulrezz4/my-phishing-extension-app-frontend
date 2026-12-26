@@ -15,6 +15,11 @@ export function classifyRisk(result) {
   return { score, threshold, status: isPhishing ? 'phishing' : 'legit' };
 }
 
+// Verdict for saving `siteUrl`. A result for another URL, or none, counts as 'unchecked'.
+export function saveVerdict(risk, siteUrl) {
+  return (risk?.checkedUrl === siteUrl && risk.status) || 'unchecked';
+}
+
 // Autofill fails closed: only a fresh 'legit' verdict allows it.
 export async function checkBeforeFill(url) {
   try {

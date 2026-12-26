@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { installChromeMock } from './chromeMock.js';
 import { encryptCredential, decryptCredential, deriveKeyFromPin, encryptText, openVault, mergeUpgrades, arrayBufferToHex, generateSalt, generateIV } from '../src/utils/encryption.js';
 import { verifyPin, savePin, isPinSetup, createSession, getSessionPin, isSessionUnlocked, clearSession, MAX_PIN_ATTEMPTS, PIN_LOCKOUT_MS } from '../src/utils/pinAuth.js';
-import { classifyRisk, checkBeforeFill } from '../src/utils/api.js';
+import { classifyRisk, checkBeforeFill, saveVerdict } from '../src/utils/api.js';
+import { logEvent, EventTypes } from '../src/utils/eventLogger.js';
 import { checkUrlMatchesCredentials, originOf, withScheme, faviconFor } from '../src/utils/url.js';
 
 let chrome;
@@ -194,4 +195,23 @@ test('autofill is allowed only on a fresh legit verdict', async (t) => {
     fetchMock.mock.mockImplementation(impl);
     assert.equal(await checkBeforeFill('https://bank.example.com/'), expected);
   }
+});
+
+test('a save needs a legit verdict for the exact URL being saved', () => {
+  const url = 'https://bank.example.com/login';
+  assert.equal(saveVerdict({ status: 'legit', score: 0.1, checkedUrl: url }, url), 'legit');
+  assert.equal(saveVerdict({ status: 'phishing', score: 0.9, checkedUrl: url }, url), 'phishing');
+  assert.equal(saveVerdict({ status: 'legit', score: 0.1, checkedUrl: 'https://other.example.com/' }, url), 'unchecked');
+  assert.equal(saveVerdict({ score: null, checkedUrl: url }, url), 'unchecked');
+  assert.equal(saveVerdict(null, url), 'unchecked');
+});
+
+test('event log keeps no site name or URL, and cleans entries from older releases', () => {
+  chrome.storage.local.set({ rf_event_logs: [{ id: 'old', event: 'password_saved', domain: 'https://bank.example.com', url: 'https://bank.example.com/login', riskScore: 0.1 }] });
+  logEvent(EventTypes.PHISHING_DETECTED, { url: 'https://evil.example.com/a', domain: 'evil.example.com', riskScore: 0.9 });
+  const logs = chrome.storage.local.data.rf_event_logs;
+  assert.equal(logs.length, 2);
+  assert.ok(!JSON.stringify(logs).includes('example.com'));
+  assert.equal(logs[0].riskScore, 0.9);
+  assert.equal(logs[1].event, 'password_saved');
 });
