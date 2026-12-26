@@ -135,7 +135,7 @@ export default function VaultPage({
                         <div className="password-mono">{cred.password}</div>
                         <button 
                           className="icon-btn copy-btn" 
-                          onClick={() => onCopy(cred.password, cred.site)} 
+                          onClick={() => onCopy(cred.password)} 
                           title="Copy password"
                         >
                           Copy

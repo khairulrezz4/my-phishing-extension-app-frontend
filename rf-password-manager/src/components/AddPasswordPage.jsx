@@ -24,7 +24,8 @@ export default function AddPasswordPage({
   const passwordMissingNumber = password.length > 0 && !hasNumber;
   const passwordMissingSpecial = password.length > 0 && !hasSpecial;
   const passwordTooWeak = password.length > 0 && (passwordTooShort || passwordMissingNumber || passwordMissingSpecial);
-  const canSave = !siteRisk?.serverOffline && !usernameMissing && !passwordMissing && !passwordTooWeak;
+  const isPhishing = siteRisk?.status === 'phishing';
+  const canSave = !isPhishing && !siteRisk?.serverOffline && !usernameMissing && !passwordMissing && !passwordTooWeak;
 
   // Auto-check site when URL changes (with debounce)
   useEffect(() => {
@@ -160,7 +161,7 @@ export default function AddPasswordPage({
             type="submit" 
             className="btn-primary small"
             disabled={!canSave}
-            title={!canSave ? (siteRisk?.serverOffline ? 'Server required' : 'Complete required fields') : 'Save credential'}
+            title={!canSave ? (isPhishing ? 'Blocked: suspected phishing site' : siteRisk?.serverOffline ? 'Server required' : 'Complete required fields') : 'Save credential'}
             style={{
               opacity: (!canSave) ? 0.5 : 1,
               cursor: (!canSave) ? 'not-allowed' : 'pointer'

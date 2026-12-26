@@ -30,6 +30,14 @@ export const EventTypes = {
   VAULT_UNLOCKED: 'vault_unlocked'
 };
 
+// The log is not encrypted, so it must never reveal which sites the user has. Also cleans entries of older releases.
+function withoutSite(entry) {
+  const clean = { ...entry };
+  delete clean.domain;
+  delete clean.url;
+  return clean;
+}
+
 /**
  * Log an event to chrome.storage.local
  * @param {string} eventType - Type of event from EventTypes
@@ -50,6 +58,8 @@ export function logEvent(eventType, data = {}) {
     // Add new log at the beginning (most recent first)
     logs.unshift(logEntry);
     
+    logs = logs.map(withoutSite);
+
     // Trim to max logs
     if (logs.length > MAX_LOGS) {
       logs = logs.slice(0, MAX_LOGS);
@@ -185,12 +195,6 @@ export function exportLogsAsTxt(callback) {
           txt += `[${index + 1}] ${formattedDate}\n`;
           txt += `    Event: ${formatEventName(log.event)}\n`;
           
-          if (log.domain) {
-            txt += `    Domain: ${log.domain}\n`;
-          }
-          if (log.url) {
-            txt += `    URL: ${log.url}\n`;
-          }
           if (typeof log.riskScore === 'number') {
             txt += `    Risk Score: ${(log.riskScore * 100).toFixed(1)}%\n`;
           }

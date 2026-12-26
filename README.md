@@ -154,7 +154,8 @@ Then load in Chrome:
 
 ### Model
 - **Algorithm:** Random Forest classifier
-- **Features:** 27 URL features after selection (length and structure counts, entropy, keyword, brand, TLD and free-hosting flags)
+- **Released model:** `model-v1`, 250 trees, maximum depth 35
+- **Features:** 42 URL features (length and structure counts, entropy, keyword, brand, TLD and free-hosting flags)
 - **Extractor:** `extract_url_features` in `ML/pipeline_phishing.py`, shared by training and server
 - **Output:** `ML/model.pkl`
 
@@ -317,17 +318,18 @@ See [TESTING_EXECUTION_GUIDE.md](TESTING_EXECUTION_GUIDE.md) for detailed proced
 ## 📈 Performance
 
 ### Model Metrics
-- **Validation Accuracy:** 94.6%
-- **Validation Precision:** 95.1%
-- **Validation Recall:** 89.3%
-- **Validation F1-Score:** 0.921
-- **Test Accuracy:** 94.8%
-- **Test Precision:** 95.3%
-- **Test Recall:** 89.5%
-- **Test F1-Score:** 0.923
-- **ROC-AUC:** 0.984
+These scores are for the released `model.pkl` (`model-v1`) at threshold 0.5.
 
-See `ML/metrics_report.txt` for full details.
+| Test URLs | Accuracy | Precision | Recall | False alarms |
+|---|---|---|---|---|
+| As written in the dataset (120,858 held-out URLs) | 94.8% | 94.1% | 91.0% | 3.1% |
+| As the extension sends them (55,006 held-out URLs) | 79.9% | 87.1% | 49.9% | 4.0% |
+
+F1-score is 0.925 and ROC-AUC is 0.986 for the first row.
+
+**Known limit:** in real use the model finds about half of the phishing URLs. The browser always sends `/` after the host name, but phishing home pages in the dataset do not have it, so the model learned the missing `/` as a sign of phishing. With the `/`, recall on phishing home pages falls from 99.7% to 27.9%.
+
+`ML/metrics_report.txt` describes an earlier model with 27 features and 200 trees, not the released one.
 
 ### Server Limits
 - Batch: up to 100 URLs per request
@@ -339,9 +341,9 @@ See `ML/metrics_report.txt` for full details.
 
 This is a prototype. Known weaknesses:
 
-- **PIN protects little.** Its unsalted SHA-256 hash is in `chrome.storage.local`. A 4 to 6 digit PIN can be brute-forced quickly.
-- **Unlocked PIN is recoverable.** During a session the PIN is stored with XOR obfuscation, not encryption. Anyone who can read the browser profile can recover it and decrypt the vault.
-- **Some metadata is not encrypted.** Each entry keeps its favicon URL (which reveals the site), risk score and URL features in plain text. The event log also records site URLs.
+- **PIN protects little.** Its salted PBKDF2-SHA256 hash (100,000 iterations) is in `chrome.storage.local`. The lock after 5 wrong PINs works only in the popup. Anyone who copies the browser profile can still brute-force a 4 to 6 digit PIN.
+- **Unlocked PIN is in memory.** During a session the PIN is in `chrome.storage.session` without encryption. It is not written to disk, but anyone who can read the browser's memory can recover it and decrypt the vault.
+- **Some metadata is not encrypted.** Each entry keeps its favicon URL (which reveals the site), risk score and URL features in plain text. The event log keeps event types, times and risk scores, but no site names or URLs.
 - **The API has no authentication.** Keep it bound to `127.0.0.1`.
 - **Detection uses the URL only.** A "safe" result does not prove a site is safe.
 - **Broad browser access.** The extension runs on every `http` and `https` page.
@@ -379,7 +381,7 @@ cd ML && python server.py
 ### Model prediction errors
 1. Verify the `model.pkl` checksum
 2. Check `ML/model_config.json` exists
-3. See `ML/metrics_report.txt` for model info
+3. See [Model Metrics](#model-metrics) for model info
 
 ---
 

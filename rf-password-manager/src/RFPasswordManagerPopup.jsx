@@ -7,7 +7,7 @@ import VaultPage from "./components/VaultPage";
 import AddPasswordPage from "./components/AddPasswordPage";
 import PinSetup from "./components/PinSetup";
 import PinPrompt from "./components/PinPrompt";
-import { queryLocalModel, classifyRisk, checkBeforeFill } from "./utils/api";
+import { queryLocalModel, classifyRisk, checkBeforeFill, saveVerdict } from "./utils/api";
 import { withScheme, originOf, checkUrlMatchesCredentials } from "./utils/url";
 import { 
   loadStorageData, 
@@ -319,15 +319,9 @@ export default function RFPasswordManagerPopup() {
 
           // Log phishing detection or safe site verification
           if (status === 'phishing') {
-            logEvent(EventTypes.PHISHING_DETECTED, {
-              url: siteUrl,
-              riskScore: riskScore
-            });
+            logEvent(EventTypes.PHISHING_DETECTED, { riskScore });
           } else if (status === 'legit') {
-            logEvent(EventTypes.SITE_VERIFIED_SAFE, {
-              url: siteUrl,
-              riskScore: riskScore
-            });
+            logEvent(EventTypes.SITE_VERIFIED_SAFE, { riskScore });
           }
           
           setHomeRisk({ status, score: riskScore, url: siteUrl, threshold, tabId: tab.id });
@@ -374,8 +368,13 @@ export default function RFPasswordManagerPopup() {
       setStatusMessage("⚠️ Cannot save: ML Server is offline. Phishing detection required.");
       return;
     }
+    const verdict = saveVerdict(siteRisk, withScheme(s));
+    if (verdict === 'phishing') {
+      setStatusMessage("🚫 Cannot save: suspected phishing site.");
+      return;
+    }
     // No verdict yet, or the last check failed: run it and let the user press Save again.
-    if (typeof siteRisk?.score !== 'number') {
+    if (verdict !== 'legit') {
       setStatusMessage("⚠️ Phishing check required before saving.");
       await onCheckSite(s);
       return;
@@ -450,10 +449,7 @@ export default function RFPasswordManagerPopup() {
       });
 
       // Log password saved event
-      logEvent(EventTypes.PASSWORD_SAVED, {
-        domain: normalizedSite,
-        riskScore: newCred.riskScore
-      });
+      logEvent(EventTypes.PASSWORD_SAVED, { riskScore: newCred.riskScore });
       
       setForm({ site: "", username: "", password: "" });
       setSiteRisk(null);
@@ -466,8 +462,6 @@ export default function RFPasswordManagerPopup() {
   }
 
   function onDelete(id) {
-    const deletedCred = credentials.find((c) => c.id === id);
-    
     // Load encrypted credentials from storage, filter out the deleted one, save back
     loadStorageData(['rf_creds'], (res) => {
       const encryptedList = Array.isArray(res.rf_creds) ? res.rf_creds : [];
@@ -482,11 +476,7 @@ export default function RFPasswordManagerPopup() {
       setLoadTrigger((prev) => prev + 1);
       
       // Log password deleted event
-      if (deletedCred) {
-        logEvent(EventTypes.PASSWORD_DELETED, {
-          domain: deletedCred.site
-        });
-      }
+      logEvent(EventTypes.PASSWORD_DELETED);
       
       setStatusMessage("Deleted");
     });
@@ -520,23 +510,16 @@ export default function RFPasswordManagerPopup() {
     setRevealedId(revealedId === id ? null : id);
     
     // Log password revealed event (only when revealing, not hiding)
-    if (isRevealing) {
-      const cred = credentials.find((c) => c.id === id);
-      if (cred) {
-        logEvent(EventTypes.PASSWORD_REVEALED, {
-          domain: cred.site
-        });
-      }
-    }
+    if (isRevealing) logEvent(EventTypes.PASSWORD_REVEALED);
   }
 
-  function onCopy(text, domain = 'unknown') {
+  function onCopy(text) {
     navigator.clipboard.writeText(text).then(() => {
       setStatusMessage("Copied to clipboard");
       setTimeout(() => setStatusMessage(""), 1200);
       
       // Log password copied event
-      logEvent(EventTypes.PASSWORD_COPIED, { domain });
+      logEvent(EventTypes.PASSWORD_COPIED);
     });
   }
 
@@ -576,9 +559,9 @@ export default function RFPasswordManagerPopup() {
 
   function onFillCredential(cred) {
     const site = withScheme(cred.site);
-    const logFill = () => logEvent(EventTypes.PASSWORD_AUTOFILLED, { domain: cred.site });
+    const logFill = () => logEvent(EventTypes.PASSWORD_AUTOFILLED);
     const block = (verdict) => {
-      logEvent(EventTypes.AUTOFILL_BLOCKED, { domain: cred.site, reason: verdict });
+      logEvent(EventTypes.AUTOFILL_BLOCKED, { reason: verdict });
       setStatusMessage(verdict === 'phishing'
         ? '🚫 Autofill blocked on a suspected phishing site.'
         : '🚫 Autofill blocked: phishing check unavailable.');
