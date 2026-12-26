@@ -211,7 +211,8 @@ test('event log keeps no site name or URL, and cleans entries from older release
   logEvent(EventTypes.PHISHING_DETECTED, { url: 'https://evil.example.com/a', domain: 'evil.example.com', riskScore: 0.9 });
   const logs = chrome.storage.local.data.rf_event_logs;
   assert.equal(logs.length, 2);
-  assert.ok(!JSON.stringify(logs).includes('example.com'));
+  assert.deepEqual(Object.keys(logs[0]).sort(), ['event', 'id', 'riskScore', 'timestamp']);
+  assert.deepEqual(Object.keys(logs[1]).sort(), ['event', 'id', 'riskScore']);
   assert.equal(logs[0].riskScore, 0.9);
   assert.equal(logs[1].event, 'password_saved');
 });
