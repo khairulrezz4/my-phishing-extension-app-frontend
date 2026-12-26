@@ -1,20 +1,28 @@
 ---
 name: Application DevSecOps Pipeline
 
-# main and develop are protected by a ruleset and do not run this pipeline.
 on:
   push:
     branches:
       - 'feature/**'
       - 'release/**'
+      - develop
+      - main
     tags:
       - 'v*'
+  pull_request:
+    branches:
+      - develop
+      - main
+  schedule:
+    # Weekly, Monday UTC: finds new vulnerabilities in unchanged code. Runs on main only.
+    - cron: '17 2 * * 1'
 
 permissions:
   contents: read
 
 concurrency:
-  group: dso-${{ github.workflow }}-${{ github.ref }}
+  group: dso-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 jobs:
